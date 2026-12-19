@@ -4,6 +4,41 @@ All notable changes to `datom-maps-node` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] — 2026-12-19
+
+### Added
+- **`ledger.mjs`**: encode/decode d5 `sync` facts, append to the local ledger
+  (`~/.datom/ledger.d5.jsonl`), read/tail it, and batch-post events to the hub.
+- **`blob.mjs`**: content-addressed 5 MB junk-file chunker — deterministic junk
+  bytes split into 16 KiB fragments with a `blake3` manifest root.
+- **`send`** (`send --junk 5MB` / `send <file>`) and **`ledger`** commands.
+- **Sync-event hub route** (`POST /api/nodes/sync-event`) and a `?type=sync`
+  (and `?since=`) filter on the events endpoint.
+- **datom.world-native streaming tail**: the shared ledger tail is streamed as
+  `:http/chunk` d5 effects — no SSE/WSS.
+- **`watch.html`** live dashboard: a tuple-interpreter that tails
+  `/api/nodes/events?type=sync` and draws the distribution tree
+  (`from_node → to_node`) as chunks arrive.
+
+## [1.0.0] — 2026-12-19
+
+### Added
+- **TCP/HTTP datom endpoint** (`peer-server.mjs`): serves `GET /health`,
+  `/segments`, `/manifest`, and `/segment` (with a hex hash path param).
+  Defaults to **OFF**, so outbound-only behavior is preserved.
+- **Peer client + gossip** (`peer-client.mjs` + `gossip.mjs`): fetch a peer's
+  manifest, diff it against the local replica, pull missing segments, and
+  verify pulled content against its content address.
+- **Stable copy-manifest/2**: drops timestamps in favor of `node_id` +
+  `peer_addrs`.
+- **`manifest` command**.
+- **Config keys**: `peer_enabled`, `peer_host`, `peer_port`, `peer_addrs`,
+  `sync_gossip_ms`.
+
+### Changed
+- **`dht.mjs`** gains `advertiseManifest`: the DHT now handles discovery and
+  announcement only; bytes move over the peer endpoint, not the bridge.
+
 ## [0.9.0] — 2026-12-19
 
 ### Added

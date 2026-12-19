@@ -277,6 +277,30 @@ export function serveSegment(handle, jsonText) {
 }
 
 /**
+ * Advertise the stable (timestamp-free) copy manifest over the DHT so peers
+ * can discover each other. This is the DHT's only role in v1.0: a rendezvous
+ * board for the manifest's content address — actual byte movement happens over
+ * the new peer transport, not here.
+ *
+ * `manifestJson` is the manifest's JSON text (already timestamp-free). It is
+ * materialized into the local store and announced, so another node resolving
+ * the returned `blake3-<hex>` root can find this node. Returns the root address
+ * on success, or null (never throws) when the bridge is unavailable (Node 18),
+ * the manifest is missing, or materialize/announce fails.
+ */
+export function advertiseManifest(cfg, manifestJson) {
+  if (!bridge()) return null;
+  if (typeof manifestJson !== 'string' || !manifestJson) return null;
+  const store = open(cfg);
+  if (!store) return null;
+  try {
+    return serveSegment(store.handle, manifestJson);
+  } finally {
+    safe(() => close(store.handle));
+  }
+}
+
+/**
  * Best-effort list of content addresses the local store holds.
  *
  * LIMITATION: the dao.jing bridge exposes no enumeration of stored/announced

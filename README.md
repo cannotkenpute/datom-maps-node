@@ -292,6 +292,93 @@ The DHT bridge still needs **Node.js ≥ 22** (`dao.jing.dht` `require()`s an
 ESM module); the node keeps finding a suitable runtime on its own, and sync
 degrades gracefully to the hub path when it cannot.
 
+## Network sync (P2P over the datom endpoint)
+
+The DHT bridge routes content *addresses* but does not move segment *bytes*
+between nodes; for full peer-to-peer sync the node adds a **TCP/HTTP datom
+endpoint** that serves segment bytes directly. It is **outbound-friendly by
+default**: `peer_enabled` is OFF, so an outbound-only node keeps working with
+zero config change — no listener, no gossip egress. Enabling it turns the node
+into a peer that other nodes can pull missing segments from.
+
+- **The datom endpoint** — a small TCP/HTTP server on each enabled peer, built
+  on `node:http`. It serves a coherent REST surface:
+  - `GET /segment/<blake3-hex>` — one segment's raw JSON bytes (from `segments/`
+    or `active/`), verified by content hash, else `404`.
+  - `GET /manifest` — the node's copy manifest (stable, timestamp-free).
+  - `GET /segments` — the list of segment hashes this node holds (for gossip
+    diff).
+  - `GET /health` — liveness + node id + version.
+
+- **Gossip + pull loop** — on a timer (`sync_gossip_ms`, default 30 s), for each
+  peer the node fetches the peer's `/manifest`, diffs its own copy against it
+  (missing hashes only), then `GET /segment/<hash>` for each missing one,
+  **verifies the content hash**, writes it to `segments/<hash>.json`, and
+  `reconcile`s. This is how fragments appear on every node automatically.
+  Content verification is mandatory on every inbound segment — unverified bytes
+  are never written.
+
+- **Copy manifest v2** — a stable, timestamp-free form (`datom-maps-copy/2`)
+  whose root `blake3-<hex>` is a stable address, so one address reconstructs the
+  full topology. Fields: `format`, `version`, `head`, `count`, `segments`
+  (`hash → shard`), `node_id`, `peer_addrs`.
+
+- **Reachability (tailnet vs public)** — `peer_addrs` lists *all* dialable
+  addresses per node, tailnet first then public, so a peer can try the nearest
+  private address before falling back to a public one. On tailnet, peers dial
+  `100.x.x.x:8790`; `sol`/`luna` can additionally expose their public IP
+  (`:8790`) to off-tailnet nodes. The mechanism is identical either way — only
+  the addresses differ. (Opening the public ports is a deployment step; the
+  node ships the code + config to support it.)
+
+- **`datom-maps-node manifest`** — builds and prints the copy manifest v2 for
+  the local replica (head, count, and the `segment → shard` map), reporting its
+  stable `blake3-…` root.
+
+New config keys (all defaulted):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `peer_enabled` | `false` | Enable the datom endpoint (listener + gossip egress). OFF keeps the node outbound-only. |
+| `peer_host` | — | Interface the datom endpoint binds to. |
+| `peer_port` | `8790` | TCP port the datom endpoint listens on. |
+| `peer_addrs` | — | All dialable addresses for this node (`host:port`, tailnet first then public). |
+| `sync_gossip_ms` | `30000` | Gossip + pull loop interval, in milliseconds. |
+
+```bash
+datom-maps-node manifest     # build + print copy manifest v2 → blake3-… root
+```
+
+The hub remains the registry, scheduler and datom source of last resort: nodes
+pull from **peers first**, hub fallback second. The endpoint is hardened
+against path traversal and unbounded reads (segment size cap ~7 MB).
+
+## Live distribution ledger
+
+Every fragment a node acquires is recorded as a **d5 sync fact** — an
+append-only `sync/*` event the node writes to its local ledger and posts to the
+hub's shared ledger. The hub streams that ledger tail as native
+`:http/chunk` effects, and a browser dashboard interprets the tuples to draw
+the live distribution tree. No bespoke protocol: the stream is the same d5
+data a historical read returns, just delivered live.
+
+- **`send`** — `datom-maps-node send --junk 5MB` (or `send <file>`) generates a
+  5 MB junk file (or loads an existing one), content-addresses it (16 KiB
+  fragments + a `blake3` manifest root), and pushes it into the DHT so peers
+  pull it. Each fragment a node acquires produces a `sync/*` fact.
+
+- **Local ledger** — each node appends the `sync` facts to
+  `~/.datom/ledger.d5.jsonl` (one JSONL line = one event's 5-tuples). The same
+  facts are batched to the hub's shared ledger via `POST /api/nodes/sync-event`.
+
+- **`ledger`** — `datom-maps-node ledger` reads the local ledger back
+  (optionally filtered by `type` / `since`) and prints the sync facts.
+
+- **Live dashboard** — `watch.html` tails `GET /api/nodes/events?type=sync` and
+  renders the distribution tree (`from_node → to_node`) as chunks arrive. The
+  stream is the **`:http/chunk` datom.world-native** effect (`:http/head` →
+  `:http/chunk` raw d5 JSONL lines → `:http/end`), **not SSE/WSS**.
+
 ## Updates (no git needed)
 
 The hub publishes the current node script; the node can update itself:

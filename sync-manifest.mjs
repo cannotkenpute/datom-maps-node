@@ -21,6 +21,9 @@ import { shardOf } from './replica.mjs';
 export const FORMAT = 'datom-maps-copy/1';
 export const VERSION = 1;
 
+export const FORMAT_V2 = 'datom-maps-copy/2';
+export const VERSION_V2 = 2;
+
 const SEGMENT_FILE = /^[0-9a-f]+\.json$/i; // content hash + '.json'
 
 /**
@@ -121,13 +124,120 @@ export function parseManifest(jsonOrObj) {
 }
 
 /**
- * Segments named in `manifest` that are absent from `localDir` (no copy under
- * segments/, active/, or inactive/). Returns [{hash, shard}].
+ * Build a v2 copy manifest: a STABLE content address with no timestamps, so
+ * the manifest root does not change between identical copy states. Adds the
+ * node identity (`node_id`) and reachability (`peer_addrs`) required by the
+ * v1.0 sync protocol. Other than that it mirrors buildManifest: scans
+ * copyDir/segments/, resolves head from manifest.json, computes each shard
+ * via replica.shardOf.
  *
- * @param {object} manifest  A parsed/built manifest object.
- * @param {string} localDir  Directory holding segments/, active/, inactive/.
- * @returns {{hash: string, shard: number}[]}
+ * @param {string} copyDir  Directory holding segments/ and manifest.json.
+ * @param {{head?: string, nodeId?: string, peerAddrs?: string[], shards?: number, count?: number}} [opts]
+ * @returns {{format, version, head, count, node_id, peer_addrs, segments}}
  */
+export function buildManifestV2(copyDir, { head = '', nodeId = '', peerAddrs = [], shards = 16, count = 0 } = {}) {
+  const segDir = path.join(copyDir, 'segments');
+  const hashes = [];
+  if (fs.existsSync(segDir)) {
+    for (const f of fs.readdirSync(segDir)) {
+      if (SEGMENT_FILE.test(f)) hashes.push(f.replace(/\.json$/, ''));
+    }
+  }
+  hashes.sort();
+
+  // Head is authoritative in manifest.json; fall back to the passed value.
+  let resolvedHead = head;
+  const mf = path.join(copyDir, 'manifest.json');
+  if (fs.existsSync(mf)) {
+    try {
+      const onDisk = JSON.parse(fs.readFileSync(mf, 'utf8'));
+      if (onDisk && typeof onDisk.head === 'string' && onDisk.head) {
+        resolvedHead = onDisk.head;
+      }
+    } catch {
+      // corrupt/empty manifest.json — keep the fallback head
+    }
+  }
+
+  const segments = {};
+  for (const h of hashes) segments[h] = shardOf(h, shards);
+
+  // peer_addrs: sorted + deduped host:port strings.
+  const addrs = Array.from(new Set((Array.isArray(peerAddrs) ? peerAddrs : []).filter((a) => typeof a === 'string' && a))).sort();
+  const node_id = typeof nodeId === 'string' ? nodeId : '';
+
+  return {
+    format: FORMAT_V2,
+    version: VERSION_V2,
+    head: resolvedHead,
+    count: count || hashes.length,
+    node_id,
+    peer_addrs: addrs,
+    segments,
+  };
+}
+
+/**
+ * Parse and validate a v2 manifest from a JSON string or a plain object.
+ * Returns a normalized copy; throws a descriptive Error on any structural
+ * problem. `peer_addrs` is tolerated when missing (normalized to []), and
+ * `node_id` defaults to '' when absent.
+ *
+ * @param {string|object} jsonOrObj
+ * @returns {{format, version, head, count, node_id, peer_addrs, segments}}
+ */
+export function parseManifestV2(jsonOrObj) {
+  let obj = jsonOrObj;
+  if (typeof jsonOrObj === 'string') {
+    try {
+      obj = JSON.parse(jsonOrObj);
+    } catch (e) {
+      throw new Error('parseManifestV2: invalid JSON: ' + e.message);
+    }
+  }
+  if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+    throw new Error('parseManifestV2: expected an object, got ' + (obj === null ? 'null' : typeof obj));
+  }
+  if (obj.format !== FORMAT_V2) {
+    throw new Error(`parseManifestV2: unsupported format "${obj.format}" (need "${FORMAT_V2}")`);
+  }
+  if (obj.version !== VERSION_V2) {
+    throw new Error(`parseManifestV2: unsupported version ${obj.version} (need ${VERSION_V2})`);
+  }
+  if (!obj.segments || typeof obj.segments !== 'object' || Array.isArray(obj.segments)) {
+    throw new Error('parseManifestV2: segments must be a hash->int object');
+  }
+
+  const segments = {};
+  for (const [hash, shard] of Object.entries(obj.segments)) {
+    if (!SEGMENT_FILE.test(hash + '.json')) {
+      throw new Error(`parseManifestV2: invalid segment hash "${hash}"`);
+    }
+    const n = typeof shard === 'number' ? shard : Number(shard);
+    if (!Number.isInteger(n) || n < 0) {
+      throw new Error(`parseManifestV2: segment "${hash}" has non-integer shard "${shard}"`);
+    }
+    segments[hash] = n;
+  }
+
+  // peer_addrs: tolerate missing; keep only host:port-shaped strings, sorted+deduped.
+  let peerAddrs = [];
+  if (Array.isArray(obj.peer_addrs)) {
+    peerAddrs = Array.from(new Set(obj.peer_addrs.filter((a) => typeof a === 'string' && a))).sort();
+  }
+
+  return {
+    format: obj.format,
+    version: obj.version,
+    head: typeof obj.head === 'string' ? obj.head : '',
+    count: Number.isInteger(obj.count) ? obj.count : Object.keys(segments).length,
+    node_id: typeof obj.node_id === 'string' ? obj.node_id : '',
+    peer_addrs: peerAddrs,
+    segments,
+  };
+}
+
+
 export function segmentsMissingFrom(manifest, localDir) {
   const hasFile = (rel) => {
     try { return fs.existsSync(path.join(localDir, rel)); } catch { return false; }

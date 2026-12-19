@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.9.0';
+const VERSION = '1.0.0';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -98,6 +98,15 @@ function defaultConfig() {
     sync_pull_from_peers: true,
     sync_peers_limit: 16,
     sync_pull_batch: 4,
+    // v1.0 peer transport: the datom endpoint (serves segment bytes + manifest to
+    // peers). DEFAULT OFF — outbound-only nodes keep working with zero change.
+    peer_enabled: false,
+    peer_host: '0.0.0.0',
+    peer_port: 8790,
+    // Dialable peer addresses, comma-separated host:port (tailnet first, then public).
+    peer_addrs: '',
+    // Gossip + pull loop interval (ms) between peer sync rounds.
+    sync_gossip_ms: 30000,
   };
 }
 
@@ -392,6 +401,59 @@ function daemonLoop(cfg, st) {
       if (dhtUp()) dhtAnnounceActive();
     } catch (e) { log('active-sync error', e.message); }
   };
+  // ── v1.0 peer transport + gossip (datom endpoint + sync engine) ────────
+  // Outbound-only preserved: peer_enabled defaults OFF, so no listener and no
+  // gossip unless the operator opts in. Both modules are loaded dynamically so
+  // a node whose bundle lacks them (or whose runtime can't import them) keeps
+  // running unchanged — the failure is logged once and treated as a no-op.
+  const peer = { server: null, port: null };
+  let peerWarned = false;
+  const startPeer = async () => {
+    if (!cfg.peer_enabled || peer.server) return;
+    try {
+      const mod = await import('./peer-server.mjs');
+      if (typeof mod.startServer !== 'function') return;
+      const h = mod.startServer(cfg, {
+        nodeId: st.node_id,
+        head: () => head,
+        copyDir: cfg.copy_dir,
+        log: (...a) => log(...a),
+        buildManifest: () => {
+          // stable content-addressed manifest for the endpoint (/manifest).
+          try { return replica.buildManifest ? replica.buildManifest(cfg.copy_dir, { head, shards: cfg.shards || 16, nodeId: st.node_id }) : null; } catch { return null; }
+        },
+        shardOf: replica.shardOf,
+      });
+      if (!h) return;
+      peer.server = h.server || null;
+      peer.port = h.port != null ? h.port : null;
+      const host = cfg.peer_host || '0.0.0.0';
+      log('peer endpoint on', `${host}:${peer.port}`);
+    } catch (e) {
+      if (!peerWarned) { log('peer-server unavailable:', e.message); peerWarned = true; }
+    }
+  };
+  const stopPeer = () => {
+    if (peer.server) {
+      try { peer.server.close(); } catch (e) { log('peer stop error', e.message); }
+      peer.server = null;
+      peer.port = null;
+    }
+  };
+  let gossipWarned = false;
+  const gossipTick = async () => {
+    try {
+      const mod = await import('./gossip.mjs');
+      if (typeof mod.gossipOnce !== 'function') return;
+      const r = await mod.gossipOnce(cfg, { head, node_id: st.node_id }, (...a) => log(...a));
+      if (r && (r.pulled || r.missing || r.errors)) {
+        log('gossip', `pulled ${r.pulled || 0}`, `missing ${r.missing || 0}`, `errors ${r.errors || 0}`);
+      }
+    } catch (e) {
+      if (!gossipWarned) { log('gossip unavailable:', e.message); gossipWarned = true; }
+    }
+  };
+
   const beat = async (first) => {
     refresh();
     try {
@@ -445,6 +507,9 @@ function daemonLoop(cfg, st) {
     }
     dhtOpen();
     await beat(true);
+    // v1.0 peer transport: open the datom endpoint (listens only when
+    // peer_enabled; outbound-only nodes skip this entirely).
+    await startPeer();
     // Start heartbeating right away so a long offer never makes the node look
     // offline; the offer runs in parallel.
     setInterval(() => beat(false), cfg.heartbeat_ms || 20000);
@@ -464,11 +529,12 @@ function daemonLoop(cfg, st) {
       setTimeout(() => { if (dhtState.refusal) log('dht refused:', JSON.stringify(dhtState.refusal)); }, 500);
     }
     setInterval(() => syncActive(), 60 * 1000); // follow hub scheduling
+    setInterval(() => gossipTick(), cfg.sync_gossip_ms || 30000); // peer diff + pull
     setInterval(autoUpdate, 3600 * 1000); // hourly
     setTimeout(autoUpdate, 15 * 1000);    // check shortly after boot too
   })();
-  process.on('SIGTERM', () => { try { fs.unlinkSync(PID_FILE); } catch {} if (dhtUp()) dht.close(dhtState.handle); process.exit(0); });
-  process.on('SIGINT', () => { try { fs.unlinkSync(PID_FILE); } catch {} if (dhtUp()) dht.close(dhtState.handle); process.exit(0); });
+  process.on('SIGTERM', () => { try { fs.unlinkSync(PID_FILE); } catch {} if (dhtUp()) dht.close(dhtState.handle); stopPeer(); process.exit(0); });
+  process.on('SIGINT', () => { try { fs.unlinkSync(PID_FILE); } catch {} if (dhtUp()) dht.close(dhtState.handle); stopPeer(); process.exit(0); });
 }
 
 function placesFromCopy(cfg) {
@@ -658,6 +724,10 @@ function cmdMetrics(cfg) {
   const capTxt = si.cap_mb > 0 ? `${fmtMb(si.cap_mb)} cap` : 'unlimited';
   const overTxt = si.over ? ` ${C.red}⚠ over${C.reset}` : ` ${C.gray}· under${C.reset}`;
   console.log(`  ${C.bold}storage${C.reset}   ${C.cyan}${capTxt}${C.reset}${overTxt} ${C.gray}· ${(si.used_bytes / 1e6).toFixed(1)} MB used${C.reset}`);
+  {
+    const pe = peerInfo(cfg);
+    console.log(`  ${C.bold}peer${C.reset}      ${pe.enabled ? C.green + 'on' : C.gray + 'off'}${C.reset}${pe.port != null ? ` ${C.gray}port ${pe.port}${C.reset}` : ''} · ${C.gray}dialable ${pe.addrCount == null ? '—' : pe.addrCount}${C.reset} · ${C.gray}gossip ${pe.gossipMs == null ? '—' : pe.gossipMs + 'ms'}${C.reset}`);
+  }
   const dhtLine = dhtStatusLine(cfg);
   if (dhtLine) console.log(`  ${C.bold}dht${C.reset}       ${dhtLine}`);
 }
@@ -680,6 +750,8 @@ function cmdStatus(cfg) {
     const missTxt = missing == null ? '—' : missing;
     console.log(`${C.bold}sync${C.reset}      ${enabled ? C.green + 'on' : C.gray + 'off'}${C.reset}  ${C.gray}missing ${missTxt} · peers ${peers ? `configured (${(dht ? (dht.parsePeers(cfg.dht_peers) || []).length : 0)})` : 'none'}${C.reset}`);
   }
+  console.log(`${C.bold}peer${C.reset}      ${peerStatusLine(cfg)}`);
+  console.log(`${C.bold}gossip${C.reset}    ${gossipStatusLine(cfg)}`);
   console.log(`${C.bold}storage${C.reset}   ${storageLine(cfg)}`);
   const dhtLine = dhtStatusLine(cfg);
   if (dhtLine) console.log(`${C.bold}dht${C.reset}       ${dhtLine}`);
@@ -754,6 +826,100 @@ function ownDhtAddr(cfg) {
   return ip ? `${ip}:${port}` : null;
 }
 
+// v1.0 peer-transport helpers. The peer_* / sync_gossip_* config keys are
+// owned by the config region and may not exist yet on older configs: every
+// read is defensive and falls back to off/— on any error, never throwing.
+function peerEnabled(cfg) {
+  try { return !!(cfg && cfg.peer_enabled); } catch { return false; }
+}
+
+function peerPort(cfg) {
+  try { const p = Number(cfg && cfg.peer_port); return Number.isFinite(p) && p > 0 ? p : 8790; } catch { return 8790; }
+}
+
+// The endpoint's advertised host:port (host from cfg.peer_host when specific,
+// else the same interface guess as ownDhtAddr, on the peer port).
+function peerAddr(cfg) {
+  try {
+    const port = peerPort(cfg);
+    const host = String((cfg && cfg.peer_host) || '').trim();
+    if (!host) {
+      const base = ownDhtAddr(cfg);
+      if (base) {
+        const i = base.lastIndexOf(':');
+        const ipn = i >= 0 ? base.slice(0, i) : base;
+        return `${ipn}:${port}`;
+      }
+      return `0.0.0.0:${port}`;
+    }
+    return `${host}:${port}`;
+  } catch { return null; }
+}
+
+// Count of configured dialable peer addresses (cfg.peer_addrs), or the DHT
+// peers (`dht_peers`) as a fallback. Null when it cannot be derived.
+function peerAddrsCount(cfg) {
+  try {
+    const list = (cfg && cfg.peer_addrs) ? cfg.peer_addrs : null;
+    if (Array.isArray(list)) return list.length;
+    if (typeof list === 'string') {
+      const parts = list.split(',').map(s => String(s).trim()).filter(Boolean);
+      return parts.length || 0;
+    }
+    // fallback: dht_peers host:port pairs are the nearest pre-existing notion
+    // of "peers configured" and remain dialable over the endpoint.
+    if (cfg && cfg.dht_peers && String(cfg.dht_peers).trim() !== '') {
+      const parsed = dht ? (dht.parsePeers(cfg.dht_peers) || []) : [];
+      if (parsed.length) return parsed.length;
+      return String(cfg.dht_peers).split(',').filter(s => String(s).trim()).length;
+    }
+    return 0;
+  } catch { return null; }
+}
+
+function gossipIntervalMs(cfg) {
+  try {
+    const n = Number(cfg && cfg.sync_gossip_ms);
+    return Number.isFinite(n) && n > 0 ? n : 30000;
+  } catch { return 30000; }
+}
+
+// One-line endpoint + gossip summary for `status` / `metrics` (never throws).
+function peerStatusLine(cfg) {
+  const enabled = peerEnabled(cfg);
+  if (!enabled) return `${C.gray}off${C.reset}`;
+  const addr = peerAddr(cfg);
+  return `${C.green}on${C.reset} ${C.cyan}${addr || '—'}${C.reset}`;
+}
+
+function gossipStatusLine(cfg) {
+  const enabled = !!(cfg && cfg.sync_enabled);
+  const ms = gossipIntervalMs(cfg);
+  const count = peerAddrsCount(cfg);
+  const peerTxt = count == null ? '—' : count;
+  return `${enabled ? C.green + 'on' : C.gray + 'off'}${C.reset} ${C.gray}interval ${ms}ms · peers ${peerTxt}${C.reset}`;
+}
+
+// Compact endpoint state, reused by cmdMetrics and the dht hint.
+function peerInfo(cfg) {
+  const enabled = peerEnabled(cfg);
+  return {
+    enabled,
+    port: enabled ? peerPort(cfg) : null,
+    addr: enabled ? peerAddr(cfg) : null,
+    addrCount: enabled ? peerAddrsCount(cfg) : null,
+    gossipMs: enabled ? gossipIntervalMs(cfg) : null,
+  };
+}
+
+// Short 'peer on :8790' / 'peer off' hint (no color, no throw).
+function peerHint(cfg) {
+  try {
+    if (!peerEnabled(cfg)) return 'peer off';
+    return `peer on :${peerPort(cfg)}`;
+  } catch { return 'peer off'; }
+}
+
 // Missing-segment count for this node's active shard set (sync state). Null
 // when it cannot be determined (no copy dir, no replica plan). Purely local.
 function syncMissingCount(cfg) {
@@ -777,7 +943,9 @@ function dhtStatusLine(cfg) {
       const missing = syncMissingCount(cfg);
       hint = ` ${C.gray}· sync ${enabled ? 'on' : 'off'}${missing == null ? '' : ' · missing ' + missing}${C.reset}`;
     } catch { hint = ''; }
-    return `${C.cyan}${String(st.node_id || '').slice(0, 12)}${C.reset} ${C.gray}peers ${st.peers || 0} · ack ${st.ack_peers || 2} · announced ${st.announced || 0}${C.reset}` + hint + (st.refusal ? ` ${C.red}REFUSED ${JSON.stringify(st.refusal)}${C.reset}` : '');
+    let peerTxt = '';
+    try { peerTxt = ` ${C.gray}· ${peerHint(cfg)}${C.reset}`; } catch { peerTxt = ''; }
+    return `${C.cyan}${String(st.node_id || '').slice(0, 12)}${C.reset} ${C.gray}peers ${st.peers || 0} · ack ${st.ack_peers || 2} · announced ${st.announced || 0}${C.reset}` + hint + peerTxt + (st.refusal ? ` ${C.red}REFUSED ${JSON.stringify(st.refusal)}${C.reset}` : '');
   } catch { return `${C.gray}store present (${store})${C.reset}`; }
 }
 
@@ -981,6 +1149,7 @@ async function cmdConfigure(cfg) {
   const fHub = flag('hub'), fLabel = flag('label'), fCopy = flag('copy'), fHb = flag('heartbeat');
   const fDhtPeers = flag('dht-peers'), fDhtPort = flag('dht-port'), fDhtStore = flag('dht-store'), fDhtPublish = flag('dht-publish'), fDhtMaxMb = flag('dht-max-message-bytes');
   const fSyncEnabled = flag('sync-enabled'), fSyncPull = flag('sync-pull-from-peers'), fSyncLimit = flag('sync-peers-limit'), fSyncBatch = flag('sync-pull-batch');
+  const fPeerEnabled = flag('peer-enabled'), fPeerHost = flag('peer-host'), fPeerPort = flag('peer-port'), fPeerAddrs = flag('peer-addrs'), fGossipMs = flag('sync-gossip-ms');
   const fStorage = flag('storage');
   if (fStorage !== undefined) {
     const mb = parseStorageMb(fStorage);
@@ -992,7 +1161,8 @@ async function cmdConfigure(cfg) {
   }
   if (fHub !== undefined || fLabel !== undefined || fCopy !== undefined || fHb !== undefined ||
       fDhtPeers !== undefined || fDhtPort !== undefined || fDhtStore !== undefined || fDhtPublish !== undefined || fDhtMaxMb !== undefined ||
-      fSyncEnabled !== undefined || fSyncPull !== undefined || fSyncLimit !== undefined || fSyncBatch !== undefined) {
+      fSyncEnabled !== undefined || fSyncPull !== undefined || fSyncLimit !== undefined || fSyncBatch !== undefined ||
+      fPeerEnabled !== undefined || fPeerHost !== undefined || fPeerPort !== undefined || fPeerAddrs !== undefined || fGossipMs !== undefined) {
     cfg = { ...cfg,
       ...(fHub !== undefined ? { hub: fHub } : {}),
       ...(fLabel !== undefined ? { label: fLabel } : {}),
@@ -1007,6 +1177,11 @@ async function cmdConfigure(cfg) {
       ...(fSyncPull !== undefined ? { sync_pull_from_peers: fSyncPull !== 'false' && fSyncPull !== '0' } : {}),
       ...(fSyncLimit !== undefined ? { sync_peers_limit: Number(fSyncLimit) } : {}),
       ...(fSyncBatch !== undefined ? { sync_pull_batch: Number(fSyncBatch) } : {}),
+      ...(fPeerEnabled !== undefined ? { peer_enabled: fPeerEnabled !== 'false' && fPeerEnabled !== '0' } : {}),
+      ...(fPeerHost !== undefined ? { peer_host: fPeerHost } : {}),
+      ...(fPeerPort !== undefined ? { peer_port: Number(fPeerPort) } : {}),
+      ...(fPeerAddrs !== undefined ? { peer_addrs: fPeerAddrs } : {}),
+      ...(fGossipMs !== undefined ? { sync_gossip_ms: Number(fGossipMs) } : {}),
     };
     saveConfig(cfg);
     const st = nodeIdentity(cfg);
@@ -1039,13 +1214,23 @@ async function cmdConfigure(cfg) {
   const dhtPeers = await ask('DHT bootstrap peers host:port,host:port (blank = solo)', cfg.dht_peers || '');
   const dhtPort = await ask('DHT UDP port', String(cfg.dht_bind_port));
   const dhtPublish = await ask('DHT publish? (true/false)', String(cfg.dht_publish !== false));
+  const peerEnabled = await ask('Peer endpoint enabled? (true/false)', String(cfg.peer_enabled !== false));
+  const peerHost = await ask('Peer bind host', cfg.peer_host);
+  const peerPort = await ask('Peer TCP port', String(cfg.peer_port));
+  const peerAddrs = await ask('Peer addresses host:port,host:port (tailnet first; blank = none)', cfg.peer_addrs || '');
+  const gossipMs = await ask('Gossip sync interval ms', String(cfg.sync_gossip_ms));
   cfg = { ...cfg, hub, label, copy_dir: expandHome(copy), heartbeat_ms: Number(hb) || 20000,
           storage_mb: Number.isNaN(parseStorageMb(stStr)) ? (Number(cfg.storage_mb) || 0) : parseStorageMb(stStr),
           sync_enabled: !(syncEnabled === 'false' || syncEnabled === '0'),
           sync_pull_from_peers: !(syncPull === 'false' || syncPull === '0'),
           sync_peers_limit: Number(syncLimit) || cfg.sync_peers_limit,
           sync_pull_batch: Number(syncBatch) || cfg.sync_pull_batch,
-          dht_peers: dhtPeers, dht_bind_port: Number(dhtPort) || 8794, dht_publish: !(dhtPublish === 'false' || dhtPublish === '0') };
+          dht_peers: dhtPeers, dht_bind_port: Number(dhtPort) || 8794, dht_publish: !(dhtPublish === 'false' || dhtPublish === '0'),
+          peer_enabled: !(peerEnabled === 'false' || peerEnabled === '0'),
+          peer_host: peerHost || '0.0.0.0',
+          peer_port: Number(peerPort) || 8790,
+          peer_addrs: peerAddrs,
+          sync_gossip_ms: Number(gossipMs) || 30000 };
   saveConfig(cfg);
   const st = nodeIdentity(cfg);
   console.log(`\n${C.green}✓ saved${C.reset}  ${C.gray}${CONFIG_FILE}${C.reset}`);
@@ -1227,6 +1412,268 @@ async function cmdSync(cfg) {
   }
 }
 
+// `datom-maps-node manifest` (menu: f) — build the copy manifest (v2 stable
+// content address when available, else v1) and print a human summary. Local-only
+// and non-throwing: degrades gracefully when the bundle is incomplete (no
+// sync-manifest.mjs / peer-client.mjs) instead of breaking.
+async function cmdManifest(cfg) {
+  const s = copyStats(cfg.copy_dir);
+  try {
+    let syncMan = null;
+    try { syncMan = await import('./sync-manifest.mjs'); } catch { /* module not present yet */ }
+    let peerClient = null;
+    try { peerClient = await import('./peer-client.mjs'); } catch { /* module not present yet */ }
+
+    const st = nodeIdentity(cfg);
+    const nodeId = st.node_id;
+    const peerAddrs = peerClient && typeof peerClient.peerAddrs === 'function'
+      ? (peerClient.peerAddrs(cfg) || [])
+      : [];
+    const shards = cfg.shards || 16;
+
+    let manifest = null, version = null, format = null;
+    if (syncMan && typeof syncMan.buildManifestV2 === 'function') {
+      try {
+        manifest = syncMan.buildManifestV2(cfg.copy_dir, { head: s ? s.head : '', nodeId, peerAddrs, shards });
+        format = manifest && manifest.format;
+        version = manifest && manifest.version;
+      } catch (e) {
+        console.log(`${C.yellow}manifest v2 build failed: ${e.message}${C.reset} (falling back to v1)`);
+      }
+    }
+    if (!manifest) {
+      if (syncMan && typeof syncMan.buildManifest === 'function') {
+        manifest = syncMan.buildManifest(cfg.copy_dir, { head: s ? s.head : '', shards });
+        format = manifest && manifest.format;
+        version = manifest && manifest.version;
+      } else {
+        // neither v2 nor v1 available: still print a minimal summary.
+        manifest = s
+          ? { format: 'datom-copy-manifest', version: 1, head: s.head, count: s.datoms, generated_at: new Date().toISOString(), segments: {} }
+          : null;
+        format = manifest && manifest.format;
+        version = manifest && manifest.version;
+      }
+    }
+
+    console.log(`${C.bold}copy manifest${C.reset}`);
+    if (!syncMan) console.log(`  ${C.yellow}sync-manifest.mjs missing${C.reset} — ${C.gray}run \`bundle\` to pull it${C.reset}`);
+
+    const segCount = manifest && manifest.segments ? Object.keys(manifest.segments).length : (s ? s.segments : 0);
+    console.log(`  format      ${C.cyan}${format || '(none)'}${C.reset}`);
+    console.log(`  version     ${C.cyan}${version != null ? version : '(none)'}${C.reset}`);
+    console.log(`  head        ${C.cyan}${String((manifest && manifest.head) || (s && s.head) || '(none)').slice(0, 28)}${((manifest && manifest.head) || (s && s.head)) ? '…' : ''}${C.reset}`);
+    console.log(`  segments    ${C.green}${segCount}${C.reset}   ${C.gray}shards ${shards}${C.reset}`);
+    console.log(`  node_id     ${C.cyan}${nodeId}${C.reset}`);
+    console.log(`  peer_addrs  ${peerAddrs.length ? peerAddrs.map(a => `${C.cyan}${a}${C.reset}`).join(', ') : C.gray + '(none)' + C.reset}`);
+  } catch (e) {
+    console.log(`${C.red}manifest error: ${e.message}${C.reset}`);
+  }
+}
+
+// `datom-maps-node send <file>` — content-address a file into d5 fragments,
+// record a local sync fact, and (when the peer transport is available) serve
+// the fragments via peer-server so the gossip loop distributes them.
+// `send --junk <size>` (e.g. `send --junk 5MB`) skips the file and generates a
+// deterministic junk buffer. blob.mjs / ledger.mjs / peer-server.mjs are loaded
+// dynamically so a node whose bundle lacks them degrades instead of throwing.
+async function cmdSend(cfg, args = []) {
+  const arg = args[0];
+
+  let blob = null, ledger = null;
+  try { blob = await import('./blob.mjs'); } catch { /* module not present yet */ }
+  try { ledger = await import('./ledger.mjs'); } catch { /* module not present yet */ }
+
+  // --junk <size> → generate deterministic bytes instead of reading a file.
+  let buf = null, label = '';
+  if (arg === '--junk') {
+    const sizeStr = args[1];
+    if (!sizeStr) {
+      console.log(`usage: datom-maps-node send --junk <size>   ${C.gray}(e.g. 5MB, 1MB, 64KB)${C.reset}`);
+      return;
+    }
+    // parseStorageMb returns MEGABYTES; makeJunk takes BYTES, so convert.
+    const mb = parseStorageMb(sizeStr);
+    if (Number.isNaN(mb) || mb <= 0) {
+      console.log(`${C.red}bad --junk size: ${sizeStr}${C.reset} ${C.gray}(use e.g. 5MB, 1MB, 64KB)${C.reset}`);
+      return;
+    }
+    const bytes = mb * 1024 * 1024;
+    if (!blob || typeof blob.makeJunk !== 'function') {
+      console.log(`${C.yellow}blob.mjs missing${C.reset} — ${C.gray}run \`bundle\` to pull it${C.reset}`);
+      return;
+    }
+    buf = blob.makeJunk(bytes);
+    label = `junk ${sizeStr} (${bytes} bytes)`;
+  } else {
+    if (!arg) {
+      console.log(`usage: datom-maps-node send <file>   ${C.gray}(or send --junk <size>)${C.reset}`);
+      return;
+    }
+    const p = path.resolve(arg);
+    let st;
+    try { st = fs.statSync(p); } catch {
+      console.log(`${C.red}file not found: ${arg}${C.reset}`);
+      return;
+    }
+    if (!st.isFile()) {
+      console.log(`${C.red}not a file: ${arg}${C.reset}`);
+      return;
+    }
+    try { buf = fs.readFileSync(p); } catch (e) {
+      console.log(`${C.red}could not read ${arg}: ${e.message}${C.reset}`);
+      return;
+    }
+    label = `${arg} (${buf.length} bytes)`;
+  }
+
+  if (!blob || typeof blob.chunkBlob !== 'function') {
+    console.log(`${C.yellow}blob.mjs missing${C.reset} — ${C.gray}run \`bundle\` to pull it${C.reset}`);
+    return;
+  }
+
+  let chunked;
+  try { chunked = await blob.chunkBlob(buf); } catch (e) {
+    console.log(`${C.red}chunkBlob failed: ${e.message}${C.reset}`);
+    return;
+  }
+  const root = chunked && chunked.root;
+  const fragments = (chunked && Array.isArray(chunked.fragments) && chunked.fragments) || [];
+  console.log(`${C.bold}send${C.reset}  ${C.cyan}${label}${C.reset}`);
+  console.log(`  fragments  ${C.green}${fragments.length}${C.reset}`);
+  console.log(`  root       ${C.cyan}${String(root || '(none)')}${C.reset}`);
+
+  // Record a local sync fact (append-only; ledger is observability — never a
+  // hard dependency, so every failure is swallowed).
+  if (ledger && typeof ledger.appendLedger === 'function') {
+    try {
+      const st = nodeIdentity(cfg);
+      const ledgerDir = path.join(HOME, 'ledger');
+      const tuples = typeof ledger.encodeSyncEvent === 'function'
+        ? ledger.encodeSyncEvent({ nodeId: st.node_id, segment: root || '', file: root || '', fromNode: st.node_id, fromAddr: '', size: buf.length, verified: true, ts: Date.now() })
+        : null;
+      if (tuples) ledger.appendLedger(ledgerDir, tuples);
+      // Also push the fact to the hub's shared ledger so it lands in the
+      // network-wide nodes-events.d5.jsonl (best-effort; never throws).
+      try {
+        if (tuples && typeof ledger.postSyncEvent === 'function') {
+          ledger.postSyncEvent(cfg, tuples, { log: () => {} });
+        }
+      } catch { /* hub post is best-effort */ }
+    } catch { /* ledger is best-effort */ }
+  } else {
+    console.log(`  ${C.gray}ledger.mjs missing — local sync fact not recorded${C.reset}`);
+  }
+
+  // Serve via peer-server: materialize each fragment into copy_dir/segments/
+  // (file named by its 64-hex content address) so the gossip loop picks the
+  // segments up and distributes them. Requires a copy_dir + peer transport.
+  const peerOk = peerEnabled(cfg) && cfg.copy_dir && !!(dht);
+  if (!peerOk) {
+    console.log(`  ${C.gray}peer transport unavailable — enable peer_enabled (and set copy_dir) to distribute${C.reset}`);
+    return;
+  }
+  if (!fragments.length) {
+    console.log(`  ${C.gray}no fragments to serve${C.reset}`);
+    return;
+  }
+  try {
+    let peerServer = null;
+    try { peerServer = await import('./peer-server.mjs'); } catch { /* not present yet */ }
+    if (!peerServer || typeof peerServer.handleSegment !== 'function') {
+      console.log(`  ${C.gray}peer-server.mjs missing — write fragments locally but cannot serve${C.reset}`);
+    }
+    const segDir = path.join(cfg.copy_dir, 'segments');
+    fs.mkdirSync(segDir, { recursive: true });
+    let written = 0, skipped = 0;
+    for (const frag of fragments) {
+      // key is the content address: `blake3-<64hex>` — the segment file on disk
+      // is named by the bare 64-hex (peer-server's segments/<hex>.json layout).
+      let hex = String((frag && frag.key) || '');
+      hex = hex.replace(/^blake3-/, '');
+      if (!/^[0-9a-f]{64}$/.test(hex)) continue;
+      const target = path.join(segDir, `${hex}.json`);
+      if (fs.existsSync(target)) { skipped++; continue; }
+      // The fragment carries base64 bytes; write them raw so handleSegment can
+      // serve the exact segment. If no base64, fall back to the raw key only.
+      let body = null;
+      if (frag && typeof frag.base64 === 'string' && frag.base64) {
+        try { body = Buffer.from(frag.base64, 'base64'); } catch { body = null; }
+      }
+      if (body == null) body = Buffer.from(String(hex), 'utf8');
+      const tmp = path.join(segDir, `.${hex}.json.tmp`);
+      fs.writeFileSync(tmp, body);
+      fs.renameSync(tmp, target);
+      written++;
+    }
+    console.log(`  served     ${C.green}${written}${C.reset} fragments written to segments/${C.gray} (${skipped} already present)${C.reset}`);
+  } catch (e) {
+    console.log(`  ${C.yellow}materialize fragments failed: ${e.message}${C.reset}`);
+  }
+}
+
+// `datom-maps-node ledger [--since ts] [--type sync]` — read the local ledger
+// (sync facts) and print each line human-readable, or filter to `--type sync`.
+async function cmdLedger(cfg, args = []) {
+  let ledger = null;
+  try { ledger = await import('./ledger.mjs'); } catch { /* module not present yet */ }
+  if (!ledger || typeof ledger.readLedger !== 'function') {
+    console.log(`${C.yellow}ledger.mjs missing${C.reset} — ${C.gray}run \`bundle\` to pull it${C.reset}`);
+    return;
+  }
+  const since = (() => {
+    const i = args.indexOf('--since');
+    if (i >= 0 && args[i + 1] !== undefined) { const n = Number(args[i + 1]); return Number.isFinite(n) ? n : 0; }
+    return 0;
+  })();
+  const type = (() => {
+    const i = args.indexOf('--type');
+    return i >= 0 && args[i + 1] !== undefined ? String(args[i + 1]) : undefined;
+  })();
+  const st = nodeIdentity(cfg);
+  const ledgerDir = path.join(HOME, 'ledger');
+  let res;
+  try { res = ledger.readLedger(ledgerDir, { since, type }); } catch (e) {
+    console.log(`${C.red}could not read ledger: ${e.message}${C.reset} ${C.gray}(${ledgerDir})${C.reset}`);
+    return;
+  }
+  const lines = (res && Array.isArray(res.lines) && res.lines) || [];
+  console.log(`${C.bold}ledger${C.reset}  ${C.cyan}${st.node_id}${C.reset}  ${C.gray}${ledgerDir}${C.reset}`);
+  if (type) console.log(`  ${C.gray}filter type=${type}${C.reset}`);
+  if (since > 0) console.log(`  ${C.gray}since ${since}${C.reset}`);
+  if (!lines.length) {
+    console.log(`  ${C.gray}(no entries${type ? ' for type=' + type : ''}${since ? ' since ' + since : ''})${C.reset}`);
+    return;
+  }
+  for (const line of lines) {
+    // A line is one JSON array of d5 5-tuples for one event; print a readable
+    // summary of its type/segment/file when parseable, else the raw line.
+    let arr = line;
+    try { if (typeof line === 'string') arr = JSON.parse(line); } catch { /* keep raw */ }
+    if (Array.isArray(arr)) {
+      const d = {};
+      for (const t of arr) {
+        if (Array.isArray(t) && t.length >= 3) {
+          const k = String(t[1]);
+          if (k === 'event/type' || k === 'event/ts' || k === 'event/node' || k === 'sync/segment' || k === 'sync/file' || k === 'sync/from_node' || k === 'sync/size') d[k] = t[2];
+        }
+      }
+      const ts = d['event/ts'] != null ? new Date(Number(d['event/ts'])).toISOString() : '—';
+      const bits = [
+        ts,
+        d['event/type'] || '(line)',
+        d['event/node'] || '',
+        d['sync/segment'] ? `seg ${String(d['sync/segment']).slice(0, 20)}…` : '',
+        d['sync/file'] ? `file ${String(d['sync/file']).slice(0, 20)}…` : '',
+        d['sync/size'] != null ? `${d['sync/size']}B` : '',
+      ].filter(Boolean);
+      console.log(`  ${bits.join('  ')}`);
+    } else {
+      console.log(`  ${String(line)}`);
+    }
+  }
+}
+
 async function runOnboarding(cfg) {
   if (!onboarding) {
     // Old install without onboarding.mjs: fall back to the plain config UI.
@@ -1301,6 +1748,9 @@ ${C.bold} data${C.reset}
   ${C.cyan}h${C.reset}  dht    ${C.gray}· dao.jing.dht status${C.reset}
   ${C.cyan}b${C.reset}  bundle ${C.gray}· sync the node bundle from the hub${C.reset}
   ${C.cyan}y${C.reset}  sync   ${C.gray}· build + publish the copy manifest${C.reset}
+  ${C.cyan}f${C.reset}  manifest ${C.gray}· build the copy manifest (v2) + summary${C.reset}
+  ${C.cyan}e${C.reset}  send   ${C.gray}· content-address a file into fragments${C.reset}
+  ${C.cyan}L${C.reset}  ledger ${C.gray}· read the local sync ledger${C.reset}
 
 ${C.bold} node${C.reset}
   ${C.cyan}n${C.reset}  name   ${C.gray}· rename this node${C.reset}
@@ -1328,6 +1778,13 @@ ${C.bold} node${C.reset}
       else if (c === 'h' || c === '9') await cmdDht(cfg, []);
       else if (c === 'b') await cmdBundle(cfg);
       else if (c === 'y') { await cmdSync(cfg); await ask('\n[enter] '); }
+      else if (c === 'f') { await cmdManifest(cfg); await ask('\n[enter] '); }
+      else if (c === 'e') {
+        const p = await ask('  file (or --junk 5MB): ').catch(() => '');
+        if (p) await cmdSend(cfg, p.split(/\s+/).filter(Boolean));
+        await ask('\n[enter] ');
+      }
+      else if (c === 'L') { await cmdLedger(cfg, []); await ask('\n[enter] '); }
       else if (c === 'n') cfg = await cmdRename(cfg);
       else if (c === 'm') { cmdMetrics(cfg); await ask('\n[enter] '); }
       else if (c === 'w') { cfg = await runOnboarding(cfg); }
@@ -1376,6 +1833,9 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'peers') await cmdPeers(cfg);
   else if (cmd === 'bundle') await cmdBundle(cfg);
   else if (cmd === 'sync') await cmdSync(cfg);
+  else if (cmd === 'manifest') await cmdManifest(cfg);
+  else if (cmd === 'send') await cmdSend(cfg, argv.slice(1));
+  else if (cmd === 'ledger') await cmdLedger(cfg, argv.slice(1));
   else if (cmd === 'status') cmdStatus(cfg);
   else if (cmd === 'metrics') cmdMetrics(cfg);
   else if (cmd === 'logs') cmdLogs();
@@ -1401,6 +1861,9 @@ if (argv.includes('--daemon')) {
   peers          DHT peers: ip:port, node id, label, state
   bundle         sync the node bundle from the hub
   sync           build the copy manifest (and publish it on the DHT)
+  manifest       build the copy manifest (v2) and print a summary
+  send <file>    content-address a file into fragments (or send --junk 5MB) + record/announce
+  ledger         read the local sync ledger (ledger [--since ts] [--type sync])
   update         self-update from the hub (shows the new version's notes)
   changelog [v]  what changed — all versions, or one version's notes
   version        print the version

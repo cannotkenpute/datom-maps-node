@@ -1,0 +1,407 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>live distribution ledger</title>
+<style>
+  :root {
+    --background: #0d1117;
+    --foreground: #e6edf3;
+    --muted-foreground: #8b949e;
+    --accent: #58a6ff;
+    --border: #30363d;
+    --card: #161b22;
+    --success: #3fb950;
+    --warn: #d29922;
+    --danger: #f85149;
+    --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0; padding: 0;
+    background: var(--background);
+    color: var(--foreground);
+    font-family: var(--mono);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  body { padding: 20px 24px 48px; max-width: 980px; margin: 0 auto; }
+
+  header {
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding-bottom: 14px;
+    margin-bottom: 18px;
+    border-bottom: 1px solid var(--border);
+  }
+  h1 {
+    margin: 0;
+    font-size: 18px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--foreground);
+  }
+  h1 .dot {
+    display: inline-block;
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    margin-right: 10px;
+    background: var(--accent);
+    vertical-align: 1px;
+  }
+  .stat {
+    color: var(--muted-foreground);
+    font-size: 12px;
+  }
+  .stat b { color: var(--foreground); font-weight: 600; }
+  .stat .num { color: var(--accent); }
+
+  .status {
+    margin-left: auto;
+    font-size: 12px;
+    color: var(--muted-foreground);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .status .pill {
+    display: inline-block; width: 7px; height: 7px; border-radius: 50%;
+    background: var(--warn);
+  }
+  .status.live .pill { background: var(--success); }
+  .status.error .pill { background: var(--danger); }
+
+  .legend {
+    display: flex; gap: 20px; flex-wrap: wrap;
+    color: var(--muted-foreground); font-size: 11px;
+    margin-bottom: 18px;
+  }
+  .legend span { display: inline-flex; align-items: center; gap: 5px; }
+
+  .empty {
+    color: var(--muted-foreground);
+    text-align: center;
+    padding: 48px 0;
+  }
+
+  .file {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    margin-bottom: 16px;
+    overflow: hidden;
+  }
+  .file-head {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    background: color-mix(in srgb, var(--card) 70%, var(--background));
+    border-bottom: 1px solid var(--border);
+  }
+  .file-root {
+    font-weight: 600;
+    color: var(--foreground);
+    word-break: break-all;
+  }
+  .file-root .short { color: var(--accent); }
+  .file-meta { color: var(--muted-foreground); font-size: 11.5px; }
+
+  .edges { padding: 6px 0; }
+  .edge {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .edge:last-child { border-bottom: none; }
+  .edge.ts { color: var(--muted-foreground); font-size: 11px; white-space: nowrap; }
+  .edge-path {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .node { color: var(--foreground); }
+  .node.to { color: var(--success); }
+  .arrow { color: var(--muted-foreground); flex-shrink: 0; }
+  .seg { color: var(--accent); word-break: break-all; }
+  .seg.verified { color: var(--success); }
+  .seg.unverified { color: var(--warn); }
+  .addr { color: var(--muted-foreground); font-size: 11px; }
+  .size {
+    color: var(--muted-foreground);
+    font-size: 11.5px;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .mono { font-family: var(--mono); }
+</style>
+</head>
+<body>
+  <header>
+    <h1><span class="dot"></span>live distribution ledger</h1>
+    <span class="stat">nodes <b class="num" id="nodeCount">0</b></span>
+    <span class="stat">events <b class="num" id="eventCount">0</b></span>
+    <span class="stat">synced <b class="num" id="byteTotal">0 B</b></span>
+    <div class="status" id="status"><span class="pill"></span><span id="statusText">connecting…</span></div>
+  </header>
+
+  <div class="legend">
+    <span><span class="node to">■</span> acquiring node</span>
+    <span><span class="node">■</span> source node (from_node)</span>
+    <span><span class="seg">●</span> segment hash</span>
+    <span><span class="seg verified">●</span> verified</span>
+    <span><span class="seg unverified">●</span> unverified</span>
+  </div>
+
+  <div id="root">
+    <div class="empty">waiting for sync tuples…</div>
+  </div>
+
+<script>
+"use strict";
+// ── watch.html — a pure interpreter over datom.world d5 tuples ─────────────
+// No bespoke state machine: we fold immutable [entity attribute value tx meta]
+// sync tuples into an append-only view, then re-render. Polling pulls the
+// ledger tail from GET /api/nodes/events?type=sync&since=<lastTs>, keeping a
+// monotonic cursor of the highest tx (tuple index 3) seen so far.
+//
+// On-the-fly value host: the endpoint may return JSONL (one tuple-array per
+// line), a single JSON array of tuple-arrays, or a JSON array whose elements
+// are themselves per-event arrays — we resolve all three defensively.
+
+const BASE_URL = "https://map.datom.world";
+const EVENTS_URL = BASE_URL + "/api/nodes/events?type=sync";
+const POLL_MS = 1000;
+
+// ── immutable viewer state ─────────────────────────────────────────────────
+// edges: Map<fileRoot, Edge[]> where an Edge is a folded datom group
+//   { ts, node, segment, file, fromNode, fromAddr, size, verified, entity }
+const state = {
+  lastTs: 0,               // cursor: highest tx seen (monotonic)
+  edges: new Map(),        // file -> [edges newest-first]
+  nodes: new Set(),        // union of node + from_node
+  totalBytes: 0,           // sum of sync/size (counted once per edge)
+  order: [],               // file roots in first-seen order (reversed on render)
+};
+
+const $ = (id) => document.getElementById(id);
+const root = $("root");
+
+// ── tuple plumbing ─────────────────────────────────────────────────────────
+// A "line" is one JSON array of 5-tuples for a single event. Fold it into a
+// plain object by attribute; only sync events (event/type == "sync") produce
+// an edge.
+function foldEvent(tuples) {
+  if (!Array.isArray(tuples) || tuples.length === 0) return null;
+  const acc = {};
+  let maxTs = 0;
+  for (const t of tuples) {
+    if (!Array.isArray(t) || t.length < 5) continue;
+    const [, attr, value, tx] = t;
+    if (typeof tx === "number" && tx > maxTs) maxTs = tx;
+    // attributes of interest (also capture a few extras harmlessly)
+    acc[attr] = value;
+  }
+  if (acc["event/type"] !== "sync") return null;
+  acc._maxTs = maxTs;
+  return acc;
+}
+
+function shortHash(h) {
+  if (typeof h !== "string") return String(h ?? "");
+  if (h.length <= 16) return h;
+  return h.slice(0, 8) + "…" + h.slice(-6);
+}
+
+function fmtBytes(n) {
+  n = Number(n) || 0;
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + " MB";
+  return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
+}
+
+function fmtTime(ts) {
+  const n = Number(ts);
+  if (!n) return "—";
+  const d = new Date(n * 1000);
+  const pad = (x) => String(x).padStart(2, "0");
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+const esc = (s) =>
+  String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+// ── fold a single event into state (pure-ish: mutates our viewer copies) ──
+function ingestEvent(ev) {
+  if (!ev) return;
+  const file = typeof ev["sync/file"] === "string" && ev["sync/file"] ? ev["sync/file"] : "(unknown)";
+  const node = ev["event/node"];
+  const fromNode = ev["sync/from_node"];
+  const size = Number(ev["sync/size"]) || 0;
+  const ts = ev["event/ts"] ?? ev._maxTs ?? 0;
+
+  // Deduplicate by exact event entity so re-polled overlap never double-counts.
+  const entity = ev["entity"] || "event:e" + ts + "-" + ev["sync/segment"];
+  if (!state.edges.has(file)) state.edges.set(file, []);
+  const list = state.edges.get(file);
+  if (list.some((e) => e.entity === entity)) return;
+
+  const edge = {
+    entity,
+    ts,
+    node,
+    segment: ev["sync/segment"],
+    file,
+    fromNode,
+    fromAddr: ev["sync/from_addr"],
+    size,
+    verified: ev["sync/verified"],
+  };
+  list.push(edge);
+
+  if (node) state.nodes.add(node);
+  if (fromNode) state.nodes.add(fromNode);
+  state.totalBytes += size;
+  if (typeof ts === "number" && ts > state.lastTs) state.lastTs = ts;
+}
+
+// ── render ─────────────────────────────────────────────────────────────────
+// Group by file (blob root); newest edge first within a file; newest file first.
+function render() {
+  const files = Array.from(state.edges.entries()).sort((a, b) => {
+    const tb = Math.max(...b[1].map((e) => e.ts));
+    const ta = Math.max(...a[1].map((e) => e.ts));
+    return tb - ta;
+  });
+
+  if (files.length === 0) {
+    root.innerHTML = '<div class="empty">waiting for sync tuples…</div>';
+  } else {
+    root.innerHTML = files.map(([file, edges]) => {
+      const sorted = edges.slice().sort((a, b) => b.ts - a.ts);
+      const bytes = sorted.reduce((s, e) => s + e.size, 0);
+      const latest = Math.max(...sorted.map((e) => e.ts));
+      const segCount = new Set(sorted.map((e) => e.segment)).size;
+      return `
+        <div class="file">
+          <div class="file-head">
+            <span class="file-root">blob:<span class="short">${esc(shortHash(file))}</span></span>
+            <span class="file-meta">${sorted.length} edge${sorted.length === 1 ? "" : "s"} · ${segCount} segment${segCount === 1 ? "" : "s"} · ${fmtBytes(bytes)} · last ${fmtTime(latest)}</span>
+          </div>
+          <div class="edges">
+            ${sorted.map((e) => `
+              <div class="edge">
+                <span class="edge-path">
+                  <span class="node">${esc(e.fromNode ?? "?" )}</span>
+                  <span class="arrow">─▶</span>
+                  <span class="node to">${esc(e.node ?? "?")}</span>
+                  <span class="seg ${e.verified ? "verified" : "unverified"}">${esc(shortHash(e.segment))}</span>
+                </span>
+                <span class="addr">${esc(typeof e.fromAddr === "string" ? e.fromAddr : "")}</span>
+                <span class="size">${fmtBytes(e.size)}</span>
+                <span class="ts">${fmtTime(e.ts)}</span>
+              </div>
+            `).join("")}
+          </div>
+        </div>`;
+    }).join("");
+  }
+
+  $("nodeCount").textContent = String(state.nodes.size);
+  $("eventCount").textContent = String(
+    Array.from(state.edges.values()).reduce((s, l) => s + l.length, 0)
+  );
+  $("byteTotal").textContent = fmtBytes(state.totalBytes);
+}
+
+// ── fetch loop ─────────────────────────────────────────────────────────────
+// Normalize any response into a flat list of per-event tuple-arrays.
+function normalizePayload(body) {
+  // (a) JSONL: split on newlines, each non-empty line parses to a tuple-array.
+  // (b) A single JSON array of 5-tuples: if every element is a length-5 array
+  //     whose 2nd element is an attribute, treat it as ONE event.
+  // (c) A JSON array of per-event arrays.
+  if (Array.isArray(body)) {
+    const looksLikeOneEvent = body.every(
+      (t) => Array.isArray(t) && t.length >= 2 && typeof t[1] === "string"
+    );
+    return looksLikeOneEvent ? [body] : body.filter(Array.isArray);
+  }
+  return [];
+}
+
+async function pollOnce() {
+  const url = state.lastTs > 0 ? `${EVENTS_URL}&since=${state.lastTs}` : EVENTS_URL;
+  let res;
+  try {
+    res = await fetch(url, { headers: { accept: "application/x-ndjson, application/json, text/plain" } });
+  } catch (err) {
+    setStatus("error", "unreachable");
+    return;
+  }
+  if (!res.ok) {
+    setStatus("error", `HTTP ${res.status}`);
+    return;
+  }
+
+  const text = await res.text();
+  let events = null;
+  // Try JSON first (endpoint may return a JSON array); fall back to JSONL.
+  if (text.trim().startsWith("[") || text.trim().startsWith("{")) {
+    try { events = normalizePayload(JSON.parse(text)); }
+    catch (_) { events = null; }
+  }
+  if (!events) {
+    events = [];
+    for (const line of text.split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      try { events.push(JSON.parse(t)); }
+      catch (_) { /* skip malformed line */ }
+    }
+  }
+
+  let added = 0;
+  for (const tuples of events) {
+    const ev = foldEvent(tuples);
+    if (!ev) continue;
+    ingestEvent(ev);
+    added++;
+  }
+
+  if (added > 0) {
+    render();
+    setStatus("live");
+  } else {
+    setStatus(state.lastTs > 0 ? "live" : "live");
+  }
+}
+
+function setStatus(kind, text) {
+  const s = $("status");
+  s.className = "status " + kind;
+  $("statusText").textContent = text;
+}
+
+// Kick off the loop and re-poll every POLL_MS.
+async function loop() {
+  await pollOnce();
+  setTimeout(loop, POLL_MS);
+}
+
+render();
+loop();
+</script>
+</body>
+</html>
