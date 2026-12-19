@@ -125,6 +125,42 @@ The heartbeat reports `active_shards`, `active_N`, `active_datoms`,
 `active_bytes`, `inactive_bytes`; `/nodes` shows **Active datoms** and
 **Inactive (compressed)** per node.
 
+## dao.jing.dht (content-addressed segment distribution)
+
+The node speaks **`dao.jing.dht`** — the datom.world content-addressed
+segment layer. A DHT routes **strict content addresses** (`blake3-<hex>`) to
+the bytes; the node's datom segments are already content-addressed (a segment
+file's name IS its blake3 hash), so a reader holding an address can find the
+segment on any node that holds it.
+
+- **Store**: `dht_store` (default `~/.datom/dht/store.jing`) — a `dao.jing`
+  file store, opened with `make_dht_store`.
+- **Identity**: `dht_node_id` — 64 hex chars, derived from the store.
+- **Publish**: the daemon materializes each **active** segment into the DHT
+  store and announces its `blake3-…` address (`dht_announce`). Re-announced
+  every 30 s; previously announced addresses are remembered.
+- **Step**: the DHT interpreter is stepped every 100 ms (`dht_step(handle,
+  Date.now())`), the same cadence the hive-luna daemon uses.
+- **Peers**: `dht_peers` (e.g. `1.2.3.4:8794,5.6.7.8:8794`) bootstraps the
+  routing table; empty = solo.
+- **Bind**: `dht_bind_host` / `dht_bind_port` (default `0.0.0.0:8794`).
+  A bind refusal is reported (`dht_refusal`) in the log and status.
+- **Heartbeat**: `dht_node_id`, `dht_announced`, `dht_peers`, `dht_refusal`
+  and the `dht` capability are reported to the hub.
+- **CLI**: `datom-maps-node dht` (status) · `datom-maps-node dht get <address>`
+  (read a segment's bytes from the local DHT store).
+
+Config keys (all defaulted):
+
+```json
+{ "dht_enabled": true, "dht_store": "", "dht_peers": "",
+  "dht_publish": true, "dht_bind_host": "0.0.0.0", "dht_bind_port": 8794 }
+```
+
+The compiled `dao.jing` bridge is vendored at `vendor/jing.js` (shadow-cljs
+`hive.jing_bridge`) with its `@noble/hashes` dependency; it needs **Node.js
+22+** (it `require()`s an ESM module). `dht.mjs` is the node-side driver.
+
 ## Updates (no git needed)
 
 The hub publishes the current node script; the node can update itself:

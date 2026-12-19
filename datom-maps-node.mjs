@@ -16,9 +16,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { spawn, execFileSync } from 'node:child_process';
 import readline from 'node:readline';
 import * as replica from './replica.mjs';
+import * as dht from './dht.mjs';
 
 const HOME = process.env.DATOM_NODE_HOME || path.join(os.homedir(), '.datom');
 const CONFIG_FILE = path.join(HOME, 'config.json');
@@ -26,7 +27,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.5.0';
+const VERSION = '0.6.0';
 const SELF = path.resolve(process.argv[1]);
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -64,6 +65,15 @@ function defaultConfig() {
     heartbeat_ms: 20000,
     offer_chunk: 3000,
     shards: 16,
+    // dao.jing.dht: content-addressed segment distribution. The node opens a
+    // DHT store, materializes + announces its segment addresses, and steps
+    // the DHT interpreter (see dht.mjs).
+    dht_enabled: true,
+    dht_store: '',
+    dht_peers: '',
+    dht_publish: true,
+    dht_bind_host: '0.0.0.0',
+    dht_bind_port: 8794,
   };
 }
 
@@ -73,7 +83,22 @@ function loadConfig() {
   try { c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch {}
   const m = { ...defaultConfig(), ...c };
   m.copy_dir = expandHome(m.copy_dir || '');
+  if (!m.dht_store) m.dht_store = path.join(HOME, 'dht', 'store.jing');
+  if (!m.dht_peers && process.env.DATOM_DHT_PEERS) m.dht_peers = process.env.DATOM_DHT_PEERS;
   return m;
+}
+
+// dao.jing.dht's bridge require()s an ESM module, which needs Node >= 22.
+// Prefer the current runtime when it qualifies, else an explicit
+// DATOM_NODE_BIN, else a Node >= 22 we can find on the box (the hive runtime).
+function nodeBin() {
+  const major = (bin) => { try { return Number(execFileSync(bin, ['--version'], { encoding: 'utf8' }).trim().replace(/^v/, '').split('.')[0]); } catch { return 0; } };
+  if (major(process.execPath) >= 22) return process.execPath;
+  if (process.env.DATOM_NODE_BIN) return process.env.DATOM_NODE_BIN;
+  for (const c of ['/opt/hive-luna/runtime/bin/node', '/usr/local/bin/node', '/usr/bin/node']) {
+    if (fs.existsSync(c) && major(c) >= 22) return c;
+  }
+  return process.execPath;
 }
 
 function expandHome(p) {
@@ -221,6 +246,55 @@ function daemonLoop(cfg, st) {
     } catch (e) { log('offer error', e.message); }
   };
   let activeInfo = null;
+  const dhtState = { handle: null, node_id: null, ack_peers: null, refusal: null, announced: new Set(), peers: [], store: cfg.dht_store };
+  const dhtUp = () => !!dhtState.handle;
+  // Sidecar for CLI `status`: the live DHT identity/counters.
+  const writeDhtSidecar = () => {
+    try {
+      if (!dhtState.store) return;
+      fs.mkdirSync(path.dirname(dhtState.store), { recursive: true });
+      fs.writeFileSync(path.join(path.dirname(dhtState.store), 'dht.json'), JSON.stringify({
+        node_id: dhtState.node_id, ack_peers: dhtState.ack_peers, refusal: dhtState.refusal,
+        peers: (dhtState.peers || []).length, announced: dhtState.announced.size,
+        bind: `${cfg.dht_bind_host || '0.0.0.0'}:${cfg.dht_bind_port != null ? cfg.dht_bind_port : 8794}`,
+        updated_at: new Date().toISOString(),
+      }, null, 2));
+    } catch {}
+  };
+  // Open the dao.jing.dht store once; report its identity/refusal in the log.
+  const dhtOpen = () => {
+    if (!cfg.dht_enabled || dhtState.handle) return;
+    if (!dht.bridge()) { log('dht bridge unavailable:', dht.bridgeError() || 'unknown'); return; }
+    try {
+      const h = dht.open(cfg);
+      if (!h) return;
+      Object.assign(dhtState, { handle: h.handle, node_id: h.node_id, ack_peers: h.ack_peers, refusal: h.refusal, peers: h.peers, store: h.store });
+      log('dht open', String(h.node_id || '').slice(0, 12), 'bind', h.bind, 'peers', (h.peers || []).length, h.refusal ? ('REFUSED ' + JSON.stringify(h.refusal)) : 'ok');
+      if (h.refusal) log('dht bind refused:', JSON.stringify(h.refusal));
+      writeDhtSidecar();
+    } catch (e) { log('dht open error', e.message); }
+  };
+  const dhtStep = () => { if (dhtUp()) { try { dht.step(dhtState.handle); } catch (e) { log('dht step error', e.message); } } };
+  // Announce the segments the node holds in `segments/` — a few per call so
+  // the event loop stays responsive (hashing 546 segments takes a while).
+  // Runs from a 500 ms timer until the directory is exhausted, then slows to
+  // a 30 s re-scan for new segments.
+  let dhtAnnounceBusy = false;
+  const dhtAnnounceActive = (batch = 4) => {
+    if (!dhtUp() || !cfg.copy_dir || dhtAnnounceBusy) return;
+    dhtAnnounceBusy = true;
+    try {
+      const segDir = path.join(cfg.copy_dir, 'segments');
+      const before = dhtState.announced.size;
+      const stats = {};
+      if (fs.existsSync(segDir)) dht.announceSegments(dhtState.handle, segDir, dhtState.announced, batch, stats);
+      if (dhtState.announced.size !== before || stats.skipped) {
+        log('dht announced', dhtState.announced.size - before, 'segments (total', dhtState.announced.size + (stats.skipped ? ', skipped ' + stats.skipped : '') + ')');
+        writeDhtSidecar();
+      }
+    } catch (e) { log('dht announce error', e.message); }
+    finally { dhtAnnounceBusy = false; }
+  };
   const syncActive = async () => {
     if (!cfg.copy_dir) return;
     try {
@@ -229,20 +303,23 @@ function daemonLoop(cfg, st) {
       activeInfo = r.body;
       // make the local disk match the hub's active plan (inflate / compress)
       replica.reconcile(cfg.copy_dir, activeInfo.shards, { log: (...a) => log(...a) });
+      if (dhtUp()) dhtAnnounceActive();
     } catch (e) { log('active-sync error', e.message); }
   };
   const beat = async (first) => {
     refresh();
     try {
       const rs = cfg.copy_dir ? replica.replicaStats(cfg.copy_dir) : null;
+      const dhtFields = dhtUp() ? { dht_node_id: dhtState.node_id, dht_announced: dhtState.announced.size, dht_peers: (dhtState.peers || []).length, dht_refusal: dhtState.refusal } : {};
       const body = first
-        ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms', 'replica'], country: await ownCountry(cfg) }
+        ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms', 'replica', ...(dhtUp() ? ['dht'] : [])], country: await ownCountry(cfg), ...dhtFields }
         : { node_id: st.node_id, head, datoms,
             active_N: (activeInfo && activeInfo.N) || (rs && rs.N) || (cfg.shards || 16),
             active_shards: activeInfo ? activeInfo.shards : (rs && rs.active_shards) || [],
             active_datoms: rs ? rs.active_datoms : null,
             active_bytes: rs ? rs.active_bytes : null,
-            inactive_bytes: rs ? rs.inactive_bytes : null };
+            inactive_bytes: rs ? rs.inactive_bytes : null,
+            ...dhtFields };
       const r = await hub(cfg, first ? '/api/nodes/hello' : '/api/nodes/heartbeat', { method: 'POST', body: JSON.stringify(body) });
       if (r.status === 404 && !first) { first = true; return beat(true); }
       if (!r.ok) log('beat error', r.status, JSON.stringify(r.body).slice(0, 120));
@@ -258,7 +335,7 @@ function daemonLoop(cfg, st) {
         log('update available', VERSION, '->', info.latest);
         await applyUpdate(cfg, info);
         log('updated to', info.latest, '- re-exec');
-        const c = spawn(process.execPath, [SELF, '--daemon'], { detached: true, stdio: 'ignore', env: process.env });
+        const c = spawn(nodeBin(), [SELF, '--daemon'], { detached: true, stdio: 'ignore', env: process.env });
         c.unref();
         process.exit(0);
       }
@@ -266,6 +343,7 @@ function daemonLoop(cfg, st) {
   };
 
   (async () => {
+    dhtOpen();
     await beat(true);
     // Start heartbeating right away so a long offer never makes the node look
     // offline; the offer runs in parallel.
@@ -277,12 +355,20 @@ function daemonLoop(cfg, st) {
       await syncActive();
       offer();
     }
+    if (dhtUp()) {
+      // drive the dao.jing.dht interpreter and announce our segment addresses
+      // in small batches (hashing the whole copy at once would starve the loop)
+      setInterval(dhtStep, 100);
+      setInterval(() => dhtAnnounceActive(4), 500);
+      setInterval(() => dhtAnnounceActive(16), 30 * 1000); // re-scan for new segments
+      setTimeout(() => { if (dhtState.refusal) log('dht refused:', JSON.stringify(dhtState.refusal)); }, 500);
+    }
     setInterval(() => syncActive(), 60 * 1000); // follow hub scheduling
     setInterval(autoUpdate, 3600 * 1000); // hourly
     setTimeout(autoUpdate, 15 * 1000);    // check shortly after boot too
   })();
-  process.on('SIGTERM', () => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(0); });
-  process.on('SIGINT', () => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(0); });
+  process.on('SIGTERM', () => { try { fs.unlinkSync(PID_FILE); } catch {} if (dhtUp()) dht.close(dhtState.handle); process.exit(0); });
+  process.on('SIGINT', () => { try { fs.unlinkSync(PID_FILE); } catch {} if (dhtUp()) dht.close(dhtState.handle); process.exit(0); });
 }
 
 function placesFromCopy(cfg) {
@@ -327,7 +413,7 @@ async function cmdStart(cfg) {
   if (pid) { console.log(`${C.yellow}node already running (pid ${pid})${C.reset}`); return; }
   const st = nodeIdentity(cfg);
   console.log(`${C.cyan}starting node ${C.bold}${st.node_id}${C.reset} ${C.gray}(${st.label})${C.reset}`);
-  const child = spawn(process.execPath, [SELF, '--daemon'], { detached: true, stdio: 'ignore', env: process.env });
+  const child = spawn(nodeBin(), [SELF, '--daemon'], { detached: true, stdio: 'ignore', env: process.env });
   child.unref();
   await new Promise(r => setTimeout(r, 1200));
   const h = await hub(cfg, '/api/nodes/hello', { method: 'POST', body: JSON.stringify({ node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'], country: await ownCountry(cfg) }) }).catch(() => null);
@@ -368,8 +454,38 @@ async function cmdPing(cfg) {
     const q = await hub(cfg, '/api/datoms/head');
     out.push(['datoms head', q.ok ? String((q.body || {}).head || '').slice(0, 28) + '…' : `HTTP ${q.status}`]);
   } catch (e) { out.push(['datoms head', `error: ${e.message}`]); }
+  try {
+    const n = await hub(cfg, `/api/nodes/${encodeURIComponent(st.node_id)}`);
+    const node = n.ok ? (n.body.node || {}) : {};
+    if (node.dht_node_id) out.push(['dht', `${String(node.dht_node_id).slice(0, 12)}… · ${node.dht_announced || 0} announced · ${node.dht_peers || 0} peers`]);
+  } catch {}
   console.log(`${C.bold}ping${C.reset}`);
   for (const [k, v] of out) console.log(`  ${C.cyan}${k}${C.reset} → ${v}`);
+}
+
+// dao.jing.dht: show the node's DHT identity/status; `dht get <address>`
+// reads a segment's bytes from the local DHT store.
+async function cmdDht(cfg, args = []) {
+  const jing = dht.bridge();
+  if (!jing) { console.log(`${C.red}dht bridge unavailable:${C.reset} ${dht.bridgeError()}`); return; }
+  const sub = args[0];
+  if (sub === 'get' && args[1]) {
+    const h = dht.open(cfg);
+    if (!h) { console.log(`${C.red}dht: could not open store${C.reset}`); return; }
+    try {
+      dht.step(h.handle);
+      const v = dht.get(h.handle, args[1]);
+      if (v == null) console.log(`${C.gray}not found: ${args[1]}${C.reset}`);
+      else console.log(v);
+    } finally { dht.close(h.handle); }
+    return;
+  }
+  const line = dhtStatusLine(cfg);
+  console.log(`${C.bold}dht${C.reset}       ${line}`);
+  console.log(`${C.bold}bridge${C.reset}    ${C.green}ok${C.reset}  ${C.gray}dao.jing.dht (vendored)${C.reset}`);
+  console.log(`${C.bold}store${C.reset}     ${cfg.dht_store}`);
+  console.log(`${C.bold}peers${C.reset}     ${(dht.parsePeers(cfg.dht_peers) || []).map(p => p.host + ':' + p.port).join(', ') || C.gray + 'none (solo)' + C.reset}`);
+  console.log(`${C.bold}bind${C.reset}      ${cfg.dht_bind_host}:${cfg.dht_bind_port}  ${C.gray}publish=${cfg.dht_publish !== false}${C.reset}`);
 }
 
 function cmdLogs() {
@@ -388,6 +504,20 @@ function cmdStatus(cfg) {
   const rs = cfg.copy_dir ? replicaStats(cfg.copy_dir) : null;
   if (rs) console.log(`${C.bold}active${C.reset}    ${C.cyan}${rs.active_datoms}${C.reset} datoms (${rs.active_shards.length}/${rs.N} shards, ${(rs.active_bytes / 1e6).toFixed(1)} MB)  ${C.gray}inactive ${(rs.inactive_bytes / 1e6).toFixed(1)} MB compressed${C.reset}`);
   else console.log(`${C.bold}datoms${C.reset}    ${C.gray}none locally${C.reset}`);
+  const dhtLine = dhtStatusLine(cfg);
+  if (dhtLine) console.log(`${C.bold}dht${C.reset}       ${dhtLine}`);
+}
+
+// The node's dao.jing.dht identity/store as seen by a CLI process (read from
+// the store file's sidecar if the daemon is running, else "not running").
+function dhtStatusLine(cfg) {
+  if (!cfg.dht_enabled) return `${C.gray}disabled${C.reset}`;
+  const store = cfg.dht_store;
+  if (!store || !fs.existsSync(store)) return `${C.gray}no store yet (${store || 'unset'})${C.reset}`;
+  try {
+    const st = JSON.parse(fs.readFileSync(path.join(path.dirname(store), 'dht.json'), 'utf8'));
+    return `${C.cyan}${String(st.node_id || '').slice(0, 12)}${C.reset} ${C.gray}peers ${st.peers || 0} · ack ${st.ack_peers || 2} · announced ${st.announced || 0}${C.reset}` + (st.refusal ? ` ${C.red}REFUSED ${JSON.stringify(st.refusal)}${C.reset}` : '');
+  } catch { return `${C.gray}store present (${store})${C.reset}`; }
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -457,12 +587,18 @@ async function cmdConfigure(cfg) {
   // Non-interactive: any of --hub / --label / --copy / --heartbeat sets the value
   // directly (no prompts) — handy for scripts and for a fresh clone.
   const fHub = flag('hub'), fLabel = flag('label'), fCopy = flag('copy'), fHb = flag('heartbeat');
-  if (fHub !== undefined || fLabel !== undefined || fCopy !== undefined || fHb !== undefined) {
+  const fDhtPeers = flag('dht-peers'), fDhtPort = flag('dht-port'), fDhtStore = flag('dht-store'), fDhtPublish = flag('dht-publish');
+  if (fHub !== undefined || fLabel !== undefined || fCopy !== undefined || fHb !== undefined ||
+      fDhtPeers !== undefined || fDhtPort !== undefined || fDhtStore !== undefined || fDhtPublish !== undefined) {
     cfg = { ...cfg,
       ...(fHub !== undefined ? { hub: fHub } : {}),
       ...(fLabel !== undefined ? { label: fLabel } : {}),
       ...(fCopy !== undefined ? { copy_dir: expandHome(fCopy) } : {}),
       ...(fHb !== undefined ? { heartbeat_ms: Number(fHb) || cfg.heartbeat_ms } : {}),
+      ...(fDhtPeers !== undefined ? { dht_peers: fDhtPeers } : {}),
+      ...(fDhtPort !== undefined ? { dht_bind_port: Number(fDhtPort) } : {}),
+      ...(fDhtStore !== undefined ? { dht_store: expandHome(fDhtStore) } : {}),
+      ...(fDhtPublish !== undefined ? { dht_publish: fDhtPublish !== 'false' && fDhtPublish !== '0' } : {}),
     };
     saveConfig(cfg);
     const st = nodeIdentity(cfg);
@@ -487,7 +623,11 @@ async function cmdConfigure(cfg) {
   const label = await ask('Node label', cfg.label);
   const copy = await ask('Datom copy dir (blank = none)', cfg.copy_dir || '');
   const hb = await ask('Heartbeat ms', String(cfg.heartbeat_ms));
-  cfg = { ...cfg, hub, label, copy_dir: expandHome(copy), heartbeat_ms: Number(hb) || 20000 };
+  const dhtPeers = await ask('DHT bootstrap peers host:port,host:port (blank = solo)', cfg.dht_peers || '');
+  const dhtPort = await ask('DHT UDP port', String(cfg.dht_bind_port));
+  const dhtPublish = await ask('DHT publish? (true/false)', String(cfg.dht_publish !== false));
+  cfg = { ...cfg, hub, label, copy_dir: expandHome(copy), heartbeat_ms: Number(hb) || 20000,
+          dht_peers: dhtPeers, dht_bind_port: Number(dhtPort) || 8794, dht_publish: !(dhtPublish === 'false' || dhtPublish === '0') };
   saveConfig(cfg);
   const st = nodeIdentity(cfg);
   console.log(`\n${C.green}✓ saved${C.reset}  ${C.gray}${CONFIG_FILE}${C.reset}`);
@@ -589,6 +729,7 @@ ${C.bold} menu${C.reset}
   ${C.cyan}6${C.reset}  manage datoms
   ${C.cyan}7${C.reset}  status / logs
   ${C.cyan}8${C.reset}  check for updates
+  ${C.cyan}9${C.reset}  dht (dao.jing.dht status)
   ${C.cyan}0${C.reset}  quit`);
     const c = await ask('> ');
     if (c === '0' || c === 'q') break;
@@ -601,6 +742,7 @@ ${C.bold} menu${C.reset}
       else if (c === '6') await cmdDatoms(cfg);
       else if (c === '7') { cmdStatus(cfg); cmdLogs(); }
       else if (c === '8') await cmdUpdate(cfg);
+      else if (c === '9') await cmdDht(cfg, []);
       else console.log(`${C.gray}?${C.reset}`);
     } catch (e) { console.log(`${C.red}error: ${e.message}${C.reset}`); }
   }
@@ -629,12 +771,13 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'configure' || cmd === 'config') await cmdConfigure(cfg);
   else if (cmd === 'ping') await cmdPing(cfg);
   else if (cmd === 'datoms') await cmdDatoms(cfg);
+  else if (cmd === 'dht') await cmdDht(cfg, argv.slice(1));
   else if (cmd === 'status') cmdStatus(cfg);
   else if (cmd === 'logs') cmdLogs();
   else if (cmd === 'update' || cmd === 'upgrade') await cmdUpdate(cfg);
   else if (cmd === 'version') console.log(`datom-maps-node v${VERSION}`);
   else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(ART);
-    console.log(`\nusage: datom-maps-node [start|stop|restart|configure|ping|datoms|status|logs|update|version]`);
+    console.log(`\nusage: datom-maps-node [start|stop|restart|configure|ping|datoms|dht|status|logs|update|version]`);
   } else await menu(cfg);
 }
