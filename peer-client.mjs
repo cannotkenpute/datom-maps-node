@@ -141,7 +141,14 @@ export function parseAddr(raw) {
  * @returns {string[]}
  */
 export function peerAddrs(cfg) {
-  const raw = cfg && Array.isArray(cfg.peer_addrs) ? cfg.peer_addrs : [];
+  // Accept both an array of "host:port" strings AND a single comma-separated
+  // string (the `configure --peer-addrs` flag stores a string). Normalize to an
+  // array before parsing/ordering.
+  let raw = [];
+  if (cfg && cfg.peer_addrs != null) {
+    if (Array.isArray(cfg.peer_addrs)) raw = cfg.peer_addrs;
+    else if (typeof cfg.peer_addrs === 'string') raw = cfg.peer_addrs.split(',').map((s) => s.trim()).filter(Boolean);
+  }
   const seen = new Set();
   const out = [];
   for (const r of raw) {
