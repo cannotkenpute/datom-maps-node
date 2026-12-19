@@ -99,6 +99,24 @@ Everything lives under `~/.datom/` (override with `DATOM_NODE_HOME`):
 ./install.sh     # symlinks datom-maps-node and datom-maps into ~/.local/bin
 ```
 
+## Updates (no git needed)
+
+The hub publishes the current node script; the node can update itself:
+
+```
+GET  /api/version         -> { ok, version, sha256, size, script_url }
+GET  /api/version/script  -> the raw datom-maps-node.mjs
+```
+
+```bash
+./datom-maps-node.mjs update      # check + self-replace (sha256 verified), restarts the daemon
+./datom-maps-node.mjs version     # print local version
+```
+
+The interactive menu also has **8 · check for updates**. The background daemon
+checks hourly and re-execs itself after updating, so a running node stays
+current without `git pull`.
+
 ## License
 
 Public domain — [The Unlicense](LICENSE).

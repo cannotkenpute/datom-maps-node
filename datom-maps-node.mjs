@@ -25,7 +25,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const SELF = path.resolve(process.argv[1]);
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -206,12 +206,30 @@ function daemonLoop(cfg, st) {
       else if (first) log('hello ok', r.body && r.body.node ? r.body.node.node_id : '');
     } catch (e) { log('beat error', e.message); }
   };
+  // Periodic self-update from the hub (no git): if the hub publishes a newer
+  // version, replace the script and re-exec the daemon.
+  const autoUpdate = async () => {
+    try {
+      const info = await checkUpdate(cfg);
+      if (info.available) {
+        log('update available', VERSION, '->', info.latest);
+        await applyUpdate(cfg, info);
+        log('updated to', info.latest, '- re-exec');
+        const c = spawn(process.execPath, [SELF, '--daemon'], { detached: true, stdio: 'ignore', env: process.env });
+        c.unref();
+        process.exit(0);
+      }
+    } catch (e) { log('auto-update error', e.message); }
+  };
+
   (async () => {
     await beat(true);
     // Start heartbeating right away so a long offer never makes the node look
     // offline; the offer runs in parallel.
     setInterval(() => beat(false), cfg.heartbeat_ms || 20000);
     if (cfg.copy_dir) offer();
+    setInterval(autoUpdate, 3600 * 1000); // hourly
+    setTimeout(autoUpdate, 15 * 1000);    // check shortly after boot too
   })();
   process.on('SIGTERM', () => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(0); });
   process.on('SIGINT', () => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(0); });
@@ -318,6 +336,61 @@ function cmdStatus(cfg) {
   console.log(`${C.bold}hub${C.reset}       ${cfg.hub}`);
   if (s) console.log(`${C.bold}datoms${C.reset}    ${C.green}${s.datoms}${C.reset} in ${s.segments} segments, ${(s.bytes / 1e6).toFixed(1)} MB  ${C.gray}head ${String(s.head).slice(0, 20)}…${C.reset}`);
   else console.log(`${C.bold}datoms${C.reset}    ${C.gray}none locally${C.reset}`);
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// self-update (no git needed): the hub serves the current script at
+// /api/version (json: version, sha256, size, script_url) and the raw script
+// at /api/version/script.
+
+function semverCmp(a, b) {
+  const pa = String(a || '0').split('.').map(n => Number(n) || 0);
+  const pb = String(b || '0').split('.').map(n => Number(n) || 0);
+  for (let i = 0; i < 3; i++) { const d = (pa[i] || 0) - (pb[i] || 0); if (d) return d; }
+  return 0;
+}
+
+function sha256Hex(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
+
+// Returns {available, latest, sha256, script_url} (never throws).
+async function checkUpdate(cfg) {
+  try {
+    const r = await hub(cfg, '/api/version');
+    if (!r.ok || !r.body || !r.body.version) return { available: false, error: r.body && r.body.error || `HTTP ${r.status}` };
+    return { available: semverCmp(r.body.version, VERSION) > 0, latest: r.body.version, sha256: r.body.sha256, script_url: r.body.script_url || '/api/version/script' };
+  } catch (e) { return { available: false, error: e.message }; }
+}
+
+// Download the new script, verify sha256, atomically replace SELF, restart.
+async function applyUpdate(cfg, info) {
+  const url = (info.script_url.startsWith('http') ? info.script_url : cfg.hub.replace(/\/+$/, '') + info.script_url);
+  const r = await fetch(url, { headers: { 'cache-control': 'no-cache' } });
+  if (!r.ok) throw new Error(`script download HTTP ${r.status}`);
+  const text = await r.text();
+  const got = sha256Hex(Buffer.from(text, 'utf8'));
+  if (info.sha256 && got !== info.sha256) throw new Error(`sha256 mismatch (got ${got.slice(0, 12)}… expected ${info.sha256.slice(0, 12)}…)`);
+  const target = SELF;
+  const backup = target + '.bak';
+  try { fs.copyFileSync(target, backup); } catch {}
+  const tmp = target + '.new';
+  fs.writeFileSync(tmp, text);
+  fs.chmodSync(tmp, 0o755);
+  fs.renameSync(tmp, target);
+  return { version: info.latest, bytes: Buffer.byteLength(text) };
+}
+
+async function cmdUpdate(cfg) {
+  console.log(`${C.bold}checking for updates${C.reset}  ${C.gray}(local v${VERSION})${C.reset}`);
+  const info = await checkUpdate(cfg);
+  if (info.error) { console.log(`${C.yellow}⚠ could not check: ${info.error}${C.reset}`); return false; }
+  if (!info.available) { console.log(`${C.green}✓ up to date (v${VERSION})${C.reset}  ${C.gray}hub: v${info.latest}${C.reset}`); return false; }
+  console.log(`${C.cyan}new version available: v${info.latest}${C.reset} (you have v${VERSION})`);
+  const hadPid = pidAlive();
+  const out = await applyUpdate(cfg, info);
+  console.log(`${C.green}✓ updated to v${out.version}${C.reset} (${out.bytes} bytes; backup at ${SELF}.bak)`);
+  if (hadPid) { cmdStop(); await new Promise(r => setTimeout(r, 400)); await cmdStart(cfg); }
+  console.log(`${C.gray}restart the menu/CLI to use the new version${C.reset}`);
+  return true;
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -463,6 +536,7 @@ ${C.bold} menu${C.reset}
   ${C.cyan}5${C.reset}  ping endpoint
   ${C.cyan}6${C.reset}  manage datoms
   ${C.cyan}7${C.reset}  status / logs
+  ${C.cyan}8${C.reset}  check for updates
   ${C.cyan}0${C.reset}  quit`);
     const c = await ask('> ');
     if (c === '0' || c === 'q') break;
@@ -474,6 +548,7 @@ ${C.bold} menu${C.reset}
       else if (c === '5') await cmdPing(cfg);
       else if (c === '6') await cmdDatoms(cfg);
       else if (c === '7') { cmdStatus(cfg); cmdLogs(); }
+      else if (c === '8') await cmdUpdate(cfg);
       else console.log(`${C.gray}?${C.reset}`);
     } catch (e) { console.log(`${C.red}error: ${e.message}${C.reset}`); }
   }
@@ -504,8 +579,10 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'datoms') await cmdDatoms(cfg);
   else if (cmd === 'status') cmdStatus(cfg);
   else if (cmd === 'logs') cmdLogs();
+  else if (cmd === 'update' || cmd === 'upgrade') await cmdUpdate(cfg);
+  else if (cmd === 'version') console.log(`datom-maps-node v${VERSION}`);
   else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(ART);
-    console.log(`\nusage: datom-maps-node [start|stop|restart|configure|ping|datoms|status|logs]`);
+    console.log(`\nusage: datom-maps-node [start|stop|restart|configure|ping|datoms|status|logs|update|version]`);
   } else await menu(cfg);
 }
