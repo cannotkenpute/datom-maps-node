@@ -33,7 +33,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.6.1';
+const VERSION = '0.6.2';
 const SELF = path.resolve(process.argv[1]);
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -80,6 +80,7 @@ function defaultConfig() {
     dht_publish: true,
     dht_bind_host: '0.0.0.0',
     dht_bind_port: 8794,
+    dht_max_message_bytes: 16 * 1024 * 1024, // store-message bound (datom segments are whole d5 files)
   };
 }
 
@@ -661,9 +662,9 @@ async function cmdConfigure(cfg) {
   // Non-interactive: any of --hub / --label / --copy / --heartbeat sets the value
   // directly (no prompts) — handy for scripts and for a fresh clone.
   const fHub = flag('hub'), fLabel = flag('label'), fCopy = flag('copy'), fHb = flag('heartbeat');
-  const fDhtPeers = flag('dht-peers'), fDhtPort = flag('dht-port'), fDhtStore = flag('dht-store'), fDhtPublish = flag('dht-publish');
+  const fDhtPeers = flag('dht-peers'), fDhtPort = flag('dht-port'), fDhtStore = flag('dht-store'), fDhtPublish = flag('dht-publish'), fDhtMaxMb = flag('dht-max-message-bytes');
   if (fHub !== undefined || fLabel !== undefined || fCopy !== undefined || fHb !== undefined ||
-      fDhtPeers !== undefined || fDhtPort !== undefined || fDhtStore !== undefined || fDhtPublish !== undefined) {
+      fDhtPeers !== undefined || fDhtPort !== undefined || fDhtStore !== undefined || fDhtPublish !== undefined || fDhtMaxMb !== undefined) {
     cfg = { ...cfg,
       ...(fHub !== undefined ? { hub: fHub } : {}),
       ...(fLabel !== undefined ? { label: fLabel } : {}),
@@ -673,6 +674,7 @@ async function cmdConfigure(cfg) {
       ...(fDhtPort !== undefined ? { dht_bind_port: Number(fDhtPort) } : {}),
       ...(fDhtStore !== undefined ? { dht_store: expandHome(fDhtStore) } : {}),
       ...(fDhtPublish !== undefined ? { dht_publish: fDhtPublish !== 'false' && fDhtPublish !== '0' } : {}),
+      ...(fDhtMaxMb !== undefined ? { dht_max_message_bytes: Number(fDhtMaxMb) } : {}),
     };
     saveConfig(cfg);
     const st = nodeIdentity(cfg);

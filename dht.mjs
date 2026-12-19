@@ -9,7 +9,7 @@
 // The DHT is driven through the compiled `dao.jing` bridge (vendored at
 // vendor/jing.js, the shadow-cljs `hive.jing_bridge`), which exposes:
 //
-//   make_dht_store(path, {ne: peers, pe: publish, de: bindHost, ee: bindPort})
+//   make_dht_store(path, {ne: peers, pe: publish, de: bindHost, ee: bindPort, mb: maxMessageBytes})
 //   dht_node_id(handle)   dht_ack_peers(handle)   dht_refusal(handle)
 //   dht_step(handle, now) dht_announce(handle, addr)
 //   materialize(handle, str) -> blake3-<hex>
@@ -67,7 +67,8 @@ export function parsePeers(v) {
 
 /**
  * Open the node's dao.jing.dht store.
- * cfg: { dht_store, dht_peers, dht_publish, dht_bind_host, dht_bind_port }
+ * cfg: { dht_store, dht_peers, dht_publish, dht_bind_host, dht_bind_port,
+ *         dht_max_message_bytes }
  * Returns { handle, node_id, ack_peers, refusal, peers, bind } or null when
  * the bridge is unavailable.
  */
@@ -80,7 +81,11 @@ export function open(cfg) {
   const publish = cfg.dht_publish !== false;
   const bindHost = cfg.dht_bind_host || '0.0.0.0';
   const bindPort = cfg.dht_bind_port != null ? Number(cfg.dht_bind_port) : 8794;
-  const handle = jing.make_dht_store(storePath, { ne: peers, pe: publish, de: bindHost, ee: bindPort });
+  // The store-message bound is composition data (default 64 KiB in the
+  // bridge); datom segments are whole d5 files that can be megabytes, so the
+  // node raises it (dht_max_message_bytes, default 16 MiB).
+  const maxMessage = Number(cfg.dht_max_message_bytes) > 0 ? Number(cfg.dht_max_message_bytes) : 16 * 1024 * 1024;
+  const handle = jing.make_dht_store(storePath, { ne: peers, pe: publish, de: bindHost, ee: bindPort, mb: maxMessage });
   return {
     handle,
     node_id: safe(() => jing.dht_node_id(handle)),

@@ -145,6 +145,10 @@ segment on any node that holds it.
   routing table; empty = solo.
 - **Bind**: `dht_bind_host` / `dht_bind_port` (default `0.0.0.0:8794`).
   A bind refusal is reported (`dht_refusal`) in the log and status.
+- **Message bound**: `dht_max_message_bytes` (default 16 MiB) — the
+  store-message ceiling. A segment is one whole d5 file (up to ~7 MB), so the
+  bridge's 64 KiB default would refuse most of them; the node raises it so
+  every segment can be materialized + announced.
 - **Heartbeat**: `dht_node_id`, `dht_announced`, `dht_peers`, `dht_refusal`
   and the `dht` capability are reported to the hub.
 - **CLI**: `datom-maps-node dht` (status) · `datom-maps-node dht get <address>`
