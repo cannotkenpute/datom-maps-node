@@ -22,13 +22,44 @@ authenticates it automatically and lists it at
                          ╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚══════╝
 ```
 
-## Quick start
+## Install
+
+**apt** (Debian/Ubuntu):
+
+```bash
+curl -fsSL https://map.datom.world/apt/install.sh | sudo sh
+sudo apt install datom-maps-node
+```
+
+or by hand:
+
+```bash
+curl -fsSL https://map.datom.world/apt/datom-maps.gpg | sudo gpg --dearmor -o /usr/share/keyrings/datom-maps.gpg
+echo "deb [signed-by=/usr/share/keyrings/datom-maps.gpg] https://map.datom.world/apt stable main" | sudo tee /etc/apt/sources.list.d/datom-maps.list
+sudo apt update && sudo apt install datom-maps-node
+```
+
+**brew** (macOS / Linuxbrew):
+
+```bash
+brew tap cannotkenpute/tap
+brew install datom-maps-node
+# or one line:
+brew install cannotkenpute/tap/datom-maps-node
+```
+
+**from source**:
 
 ```bash
 git clone https://github.com/cannotkenpute/datom-maps-node.git
 cd datom-maps-node
 ./install.sh               # symlinks into ~/.local/bin (datom-maps-node, datom-maps)
-datom-maps-node            # first run starts the onboarding wizard
+```
+
+Then run it — a fresh install starts the onboarding wizard:
+
+```bash
+datom-maps-node
 ```
 
 Requires **Node.js 18+** (built-in `fetch`); the DHT bridge needs **Node 22+**
