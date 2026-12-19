@@ -25,7 +25,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.3.0';
+const VERSION = '0.4.0';
 const SELF = path.resolve(process.argv[1]);
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -126,6 +126,28 @@ function nodeIdentity(cfg) {
 }
 
 // ────────────────────────────────────────────────────────────────────────
+// origin country (privacy-preserving: only the country code is ever sent)
+
+const GEO_FILE = path.join(HOME, 'geo.json');
+
+async function ownCountry(cfg) {
+  // cached 24h; never sent anywhere except the hub as a 2-letter code
+  try {
+    const g = JSON.parse(fs.readFileSync(GEO_FILE, 'utf8'));
+    if (g && g.cc && (Date.now() - (g.at || 0)) < 24 * 3600 * 1000) return g.cc;
+  } catch {}
+  try {
+    const r = await fetch('http://ip-api.com/json/?fields=status,countryCode', { signal: AbortSignal.timeout(6000) });
+    const j = await r.json();
+    if (j && j.status === 'success' && j.countryCode) {
+      fs.writeFileSync(GEO_FILE, JSON.stringify({ cc: j.countryCode, at: Date.now() }));
+      return j.countryCode;
+    }
+  } catch {}
+  return null;
+}
+
+// ────────────────────────────────────────────────────────────────────────
 // hub API
 
 async function hub(cfg, p, opts = {}) {
@@ -140,7 +162,7 @@ async function hub(cfg, p, opts = {}) {
 async function hello(cfg, st) {
   const r = await hub(cfg, '/api/nodes/hello', {
     method: 'POST',
-    body: JSON.stringify({ node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'] }),
+    body: JSON.stringify({ node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'], country: await ownCountry(cfg) }),
   });
   if (!r.ok) throw new Error(`hello failed: HTTP ${r.status} ${JSON.stringify(r.body)}`);
   return r.body;
@@ -198,7 +220,7 @@ function daemonLoop(cfg, st) {
     refresh();
     try {
       const body = first
-        ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'] }
+        ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'], country: await ownCountry(cfg) }
         : { node_id: st.node_id, head, datoms };
       const r = await hub(cfg, first ? '/api/nodes/hello' : '/api/nodes/heartbeat', { method: 'POST', body: JSON.stringify(body) });
       if (r.status === 404 && !first) { first = true; return beat(true); }
@@ -280,7 +302,7 @@ async function cmdStart(cfg) {
   const child = spawn(process.execPath, [SELF, '--daemon'], { detached: true, stdio: 'ignore', env: process.env });
   child.unref();
   await new Promise(r => setTimeout(r, 1200));
-  const h = await hub(cfg, '/api/nodes/hello', { method: 'POST', body: JSON.stringify({ node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'] }) }).catch(() => null);
+  const h = await hub(cfg, '/api/nodes/hello', { method: 'POST', body: JSON.stringify({ node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'], country: await ownCountry(cfg) }) }).catch(() => null);
   if (h && h.ok) {
     console.log(`${C.green}✓ registered with hub${C.reset} — online as ${C.bold}${st.node_id}${C.reset}`);
     console.log(`${C.gray}   ${cfg.hub}/nodes${C.reset}`);
