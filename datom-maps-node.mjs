@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '1.0.3';
+const VERSION = '1.0.4';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -97,7 +97,7 @@ function defaultConfig() {
     sync_enabled: true,
     sync_pull_from_peers: true,
     sync_peers_limit: 16,
-    sync_pull_batch: 4,
+    sync_pull_batch: 64,
     // v1.0 peer transport: the datom endpoint (serves segment bytes + manifest to
     // peers). DEFAULT OFF — outbound-only nodes keep working with zero change.
     peer_enabled: false,
@@ -106,7 +106,7 @@ function defaultConfig() {
     // Dialable peer addresses, comma-separated host:port (tailnet first, then public).
     peer_addrs: '',
     // Gossip + pull loop interval (ms) between peer sync rounds.
-    sync_gossip_ms: 30000,
+    sync_gossip_ms: 10000,
   };
 }
 
