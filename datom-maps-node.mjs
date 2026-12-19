@@ -482,7 +482,12 @@ async function cmdPing(cfg) {
 async function cmdDht(cfg, args = []) {
   if (!dht) { console.log(`${C.yellow}dht.mjs not present${C.reset} — run \`datom-maps-node update\` (or syncBundle) to pull the bundle`); return; }
   const jing = dht.bridge();
-  if (!jing) { console.log(`${C.red}dht bridge unavailable:${C.reset} ${dht.bridgeError()}`); return; }
+  if (!jing) {
+    const major = Number(process.versions.node.split('.')[0]);
+    console.log(`${C.red}dht bridge unavailable:${C.reset} ${dht.bridgeError()}`);
+    if (major < 22) console.log(`${C.yellow}  Node ${process.versions.node} is too old for the dao.jing bridge — it needs Node >= 22 (or set DATOM_NODE_BIN)`);
+    return;
+  }
   const sub = args[0];
   if (sub === 'get' && args[1]) {
     const h = dht.open(cfg);
