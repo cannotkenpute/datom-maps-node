@@ -93,7 +93,7 @@ function countDatomsFromGz(file) {
  * set. Inflates (gunzip) newly active shards, compresses the ones no longer
  * active. Idempotent and resumable; never deletes the replicated copy.
  */
-export function reconcile(dir, desiredShards, { log = () => {} } = {}) {
+export function reconcile(dir, desiredShards, { log = () => {}, onMissing } = {}) {
   const r = loadReplica(dir) || { version: VERSION, shards: {}, N: 0, active: [], stats: {} };
   const want = new Set(desiredShards.map(Number));
   const activeDir = path.join(dir, 'active');
@@ -102,16 +102,31 @@ export function reconcile(dir, desiredShards, { log = () => {} } = {}) {
   fs.mkdirSync(inactiveDir, { recursive: true });
 
   const hashes = replicatedSegments(dir);
+  // Hashes the shard map knows about but whose segment files may now be absent.
+  // A desired segment with no bytes anywhere (segments/ active/ inactive/) is
+  // reported via onMissing instead of being silently skipped or crashing.
+  const knownHashes = [...new Set([...hashes, ...Object.keys(r.shards || {})])];
   let inflated = 0, compressed = 0, alreadyActive = 0, alreadyInactive = 0;
   let failed = 0;
 
-  for (const h of hashes) {
+  for (const h of knownHashes) {
     try {
       const shard = r.shards[h] != null ? r.shards[h] : shardOf(h, r.N || 8);
       const src = path.join(dir, 'segments', h + '.json');
       const act = path.join(activeDir, h + '.json');
       const ina = path.join(inactiveDir, h + '.json.gz');
       const isActive = want.has(shard);
+      const hasBytes = fs.existsSync(src) || fs.existsSync(act) || fs.existsSync(ina);
+
+      if (isActive && !hasBytes) {
+        // Desired segment with no local source of truth: not an error we can
+        // recover from here — count it, notify the caller, move on.
+        failed++;
+        if (typeof onMissing === 'function') {
+          try { onMissing(h, shard); } catch { /* callback must not abort reconcile */ }
+        }
+        continue;
+      }
 
       if (isActive) {
         if (!fs.existsSync(act)) {
@@ -181,4 +196,31 @@ export function replicaStats(dir) {
     inactive_bytes: (r.stats && r.stats.inactiveBytes) || 0,
     segments: (r.stats && r.stats.segments) || 0,
   };
+}
+
+/**
+ * Segments assigned to this node (their shard is in desiredShards) but missing
+ * on disk — no segment in segments/, active/ or inactive/. Returns
+ * [{hash, shard}]. Empty array if replica.json is absent or the shard map is
+ * empty.
+ */
+export function missingSegments(dir, desiredShards) {
+  const r = loadReplica(dir);
+  if (!r || !r.shards || Object.keys(r.shards).length === 0) return [];
+  const want = new Set(desiredShards.map(Number));
+  const dirs = {
+    segments: 'segments',
+    active: 'active',
+    inactive: 'inactive',
+  };
+  const out = [];
+  for (const [hash, shard] of Object.entries(r.shards)) {
+    if (!want.has(shard)) continue;
+    const missing =
+      !fs.existsSync(path.join(dir, dirs.segments, hash + '.json')) &&
+      !fs.existsSync(path.join(dir, dirs.active, hash + '.json')) &&
+      !fs.existsSync(path.join(dir, dirs.inactive, hash + '.json.gz'));
+    if (missing) out.push({ hash, shard });
+  }
+  return out;
 }

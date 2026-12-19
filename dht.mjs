@@ -56,18 +56,22 @@ export function parsePeers(v) {
   const list = Array.isArray(v) ? v : String(v || '').split(',').map(s => s.trim()).filter(Boolean);
   const out = [];
   for (const item of list) {
-    if (item && typeof item === 'object' && item.host) {
+    if (item && typeof item === 'object' && item.host != null) {
+      const host = String(item.host).trim();
       const port = Number(item.port);
-      if (Number.isInteger(port) && port >= 0 && port <= 65535 && String(item.host).length > 0) {
-        out.push({ host: String(item.host), port });
+      // Ports are UDP source ports: valid values are integers 1..65535 (0 and
+      // anything out of range is rejected; an empty/whitespace host is too).
+      if (host.length > 0 && Number.isInteger(port) && port >= 1 && port <= 65535) {
+        out.push({ host, port });
       }
       continue;
     }
     const m = /^([^:]+):(\d+)$/.exec(String(item));
     if (m) {
+      const host = m[1].trim();
       const port = Number(m[2]);
-      if (Number.isInteger(port) && port >= 0 && port <= 65535 && m[1].length > 0) {
-        out.push({ host: m[1], port });
+      if (host.length > 0 && Number.isInteger(port) && port >= 1 && port <= 65535) {
+        out.push({ host, port });
       }
     }
   }
@@ -157,9 +161,11 @@ export function announce(handle, address) {
 /**
  * Announce segments in `segmentsDir` (only those not already in `seen`), up to
  * `budget` new ones per call (default: all). Returns the number newly
- * announced; `seen` is a Set of addresses mutated in place. A segment too
- * large for a DHT store message is skipped (added to `seen` as skipped and
- * counted in `skipped` on the returned info if requested via `stats`).
+ * announced; `seen` is a Set of addresses mutated in place. Every segment that
+ * is attempted — whether it announced successfully, failed a content-hash
+ * check, or was too large for a DHT store message — is recorded in `seen`, so
+ * it is never re-hashed/re-materialized on later scans. Oversized segments are
+ * counted in `skipped` on `stats`; successful announces set `stats.announced`.
  */
 export function announceSegments(handle, segmentsDir, seen = new Set(), budget = Infinity, stats = null) {
   const jing = bridge();
@@ -195,21 +201,96 @@ export function announceSegments(handle, segmentsDir, seen = new Set(), budget =
       seen.add(addr);
       continue;
     }
+    // Record the attempt in `seen` before announcing so that even if the
+    // announce itself throws the segment is not re-tried (and re-hashed) on
+    // the next scan; only a successful announce counts toward `stats.announced`.
+    seen.add(addr);
     try {
       jing.dht_announce(handle, addr);
-      seen.add(addr);
       n++;
-    } catch { /* ignore a single bad announce */ }
+    } catch { /* announce failed: already recorded in seen, do not retry */ }
   }
   if (stats) stats.announced = n;
   return n;
 }
 
-/** Read a segment's bytes from the local DHT store (null when absent). */
+/**
+ * Read a segment's bytes from the local DHT store (null when absent or when
+ * the bytes don't hash back to `address`). Content-addressed pull is only
+ * trustworthy if the body we get actually hashes to the address we asked for,
+ * so a hash mismatch is treated as a miss (returns null, never the bad body).
+ */
 export function get(handle, address) {
   const jing = bridge();
   if (!jing || !handle || !address) return null;
-  try { return jing.get_value(handle, address, null); } catch { return null; }
+  try {
+    const value = jing.get_value(handle, address, null);
+    if (typeof value !== 'string') return null;
+    // Addresses are strict `blake3-` + 64 lowercase hex; verify the returned
+    // body hashes to the same content before trusting it.
+    const hex = address.startsWith('blake3-') ? address.slice('blake3-'.length) : null;
+    if (!hex || !/^[0-9a-f]{64}$/.test(hex)) return null;
+    const digest = jing.content_hash(value);
+    if (digest !== hex) return null;
+    return value;
+  } catch { return null; }
+}
+
+/**
+ * Pull a segment by content address: step the DHT a bounded number of times so
+ * announcement bytes have a chance to be replicated into the local store, then
+ * read the body back and verify its content hash matches the address. Returns
+ * the segment's string on success, null otherwise (never throws).
+ */
+export function pullSegment(handle, address) {
+  const jing = bridge();
+  if (!jing || !handle || !address) return null;
+  const expected = String(address).startsWith('blake3-') ? String(address).slice('blake3-'.length) : null;
+  if (!expected || !/^[0-9a-f]{64}$/.test(expected)) return null;
+  // Step a bounded number of times (drain UDP traffic / advance work) so a
+  // peer's announce has a chance to land bytes in our local store.
+  for (let i = 0; i < 40; i++) step(handle);
+  const body = get(handle, address);
+  if (body == null) return null;
+  const hash = contentHash(body);
+  if (hash !== expected) return null;
+  return body;
+}
+
+/**
+ * Materialize a segment's JSON text into the local store (bytes + content
+ * address) and announce it to the DHT. Returns the blake3-<hex> address on
+ * success, null on bridge error.
+ */
+export function serveSegment(handle, jsonText) {
+  const jing = bridge();
+  if (!jing || !handle || typeof jsonText !== 'string') return null;
+  let addr = null;
+  try {
+    addr = jing.materialize(handle, jsonText);
+  } catch {
+    return null;
+  }
+  if (typeof addr !== 'string' || !/^blake3-[0-9a-f]{64}$/.test(addr)) return null;
+  announce(handle, addr);
+  return addr;
+}
+
+/**
+ * Best-effort list of content addresses the local store holds.
+ *
+ * LIMITATION: the dao.jing bridge exposes no enumeration of stored/announced
+ * addresses (store contents are keyed by content hash with no `.keys()` /
+ * `list` call), so a faithful enumeration is not possible from the bridge
+ * alone. We return [] rather than a fabricated list; callers that need the set
+ * should track the addresses they announced (or scan *.json segment files by
+ * name, which ARE their content hashes).
+ */
+export function listLocalAddresses(handle) {
+  // Read-mostly guard: the handle is accepted for signature compatibility and
+  // future-proofing, but the bridge has no list primitive to consult.
+  void handle;
+  return [];
 }
 
 /** Live DHT status: node id, ack peers, bind refusal, announced count. */

@@ -250,6 +250,48 @@ The compiled `dao.jing` bridge is vendored at `vendor/jing.js` (shadow-cljs
 `hive.jing_bridge`) with its `@noble/hashes` dependency; it needs **Node.js
 22+** (it `require()`s an ESM module). `dht.mjs` is the node-side driver.
 
+## Network sync (P2P over the DHT)
+
+Beyond the hub's HTTP data plane, the node can synchronize its **whole
+replica** peer-to-peer over `dao.jing.dht`. The hub stays the registry and
+scheduler (labels, online state, the shard ring); the *data* moves directly
+between nodes as content-addressed segments. Because a segment file's name IS
+its `blake3-…` hash, "announce" means "I hold these bytes" and a peer that
+replicated the announcement can serve them back on demand.
+
+- **`datom-maps-node sync`** — prints the copy summary, builds a **copy
+  manifest** describing the entire replica (`head`, datom count, and the
+  `segment → shard` map), then materializes + announces that single root over
+  the DHT. It reports the manifest's **`blake3-…` root** so any peer holding
+  the announcement can reconstruct the full topology from one address.
+
+- **Discovery + pull** — on shard takeover (a peer going down), the daemon
+  reads a peer's copy manifest to learn its topology, then **pulls only the
+  missing segments** from peers instead of re-downloading the chain from the
+  hub. Every pulled segment is **content-addressed and hash-verified** — an
+  address that does not match its `blake3` checksum is refused.
+
+- **Fail-safe fallback** — when the DHT bridge is absent (Node < 22) or the
+  node is solo (no `dht_peers`), sync falls back to **hub HTTP exactly as
+  before**. The existing hub path is never broken by P2P sync.
+
+New config keys (all defaulted):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `sync_enabled` | `true` | Enable P2P sync over the DHT. |
+| `sync_pull_from_peers` | `true` | Pull missing segments from peers on shard takeover. |
+| `sync_peers_limit` | `16` | Maximum peers to sync from at once. |
+| `sync_pull_batch` | `4` | Segments pulled in each batch from a peer. |
+
+```bash
+datom-maps-node sync     # summary + published manifest → blake3-… root
+```
+
+The DHT bridge still needs **Node.js ≥ 22** (`dao.jing.dht` `require()`s an
+ESM module); the node keeps finding a suitable runtime on its own, and sync
+degrades gracefully to the hub path when it cannot.
+
 ## Updates (no git needed)
 
 The hub publishes the current node script; the node can update itself:

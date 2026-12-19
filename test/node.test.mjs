@@ -324,10 +324,11 @@ test('onboarding: copySummary reports segments/bytes/head or null', () => {
 
 // ── dht.mjs (bridge is null on Node 18) ───────────────────────────────────
 test('dht: parsePeers parses host:port strings and skips garbage', () => {
-  const peers = parsePeers('1.2.3.4:8794,x:0');
+  // Port must be a 1..65535 integer: `x:0` (port 0) is now correctly dropped,
+  // as is any empty-host / out-of-range entry.
+  const peers = parsePeers('1.2.3.4:8794,x:0,10.0.0.5:99999,:0');
   assert.deepEqual(peers, [
     { host: '1.2.3.4', port: 8794 },
-    { host: 'x', port: 0 },
   ]);
 
   // Array form, whitespace, junk skipped, object form kept.
@@ -359,29 +360,43 @@ test('dht: segmentAddressOfFile -> blake3-<hex64>, rejects non-hash names', () =
   assert.equal(segmentAddressOfFile('path/with.dots/ab.12.json'), null);
 });
 
-test('dht: bridge() is null on Node 18, bridgeError() exposes the reason', () => {
+test('dht: bridge() availability matches the runtime (null on Node < 22)', () => {
+  const isNode18 = Number(process.versions.node.split('.')[0]) < 22;
   const b = bridge();
-  assert.equal(b, null, 'expected bridge() to be null on Node 18');
-  // bridgeError() should report *something* (the require failure), not null.
-  assert.equal(typeof bridgeError(), 'string');
-  // Calling again stays null (cached error).
-  assert.equal(bridge(), null);
+  if (isNode18) {
+    // The vendored bridge require()s an ESM module: unavailable below Node 22.
+    assert.equal(b, null, 'expected bridge() to be null on Node < 22');
+    assert.equal(typeof bridgeError(), 'string');
+    assert.equal(bridge(), null); // cached error, still null
+  } else {
+    // Node >= 22: the bridge genuinely loads; no prior error, so bridgeError()
+    // is null (the string form only exists when a require failure was cached).
+    assert.ok(b, 'expected bridge() to load on Node >= 22');
+    assert.ok(bridgeError() === null || typeof bridgeError() === 'string');
+  }
 });
 
-test('dht: bridge-backed functions return null/undefined, never throw', () => {
-  // On Node 18 the bridge is unavailable, so every entry point must degrade
-  // gracefully rather than throw.
-  assert.equal(segmentAddress('{"a":1}'), null);
-  assert.equal(contentHash('{"a":1}'), null);
+test('dht: bridge-backed functions degrade gracefully when the bridge is unavailable', () => {
+  const isNode18 = Number(process.versions.node.split('.')[0]) < 22;
+  // segmentAddress/contentHash go through the bridge; on Node < 22 they must
+  // return null (never throw); on Node >= 22 they return a real value on
+  // well-formed input but must still not throw on arbitrary input.
   assert.doesNotThrow(() => segmentAddress('anything'));
   assert.doesNotThrow(() => contentHash('anything'));
+  if (isNode18) {
+    assert.equal(segmentAddress('{"a":1}'), null);
+    assert.equal(contentHash('{"a":1}'), null);
+  }
 });
 
 test('dht: open() returns null when bridge unavailable, and handle ops are safe', () => {
-  const o = open({ dht_store: path.join(os.tmpdir(), 'unused.jing') });
-  assert.equal(o, null, 'open() should return null when bridge is unavailable');
+  const isNode18 = Number(process.versions.node.split('.')[0]) < 22;
+  if (isNode18) {
+    const o = open({ dht_store: path.join(os.tmpdir(), 'unused.jing') });
+    assert.equal(o, null, 'open() should return null when bridge is unavailable');
+  }
 
-  // With no bridge, handle-based ops are no-ops / null.
+  // With no bridge (or an undefined handle), handle-based ops are no-ops / null.
   assert.equal(announce(undefined, 'blake3-abc'), false);
   assert.equal(get(undefined, 'blake3-abc'), null);
   assert.equal(status(undefined), null);

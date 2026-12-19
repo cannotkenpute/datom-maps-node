@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.8.0';
+const VERSION = '0.9.0';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -93,6 +93,11 @@ function defaultConfig() {
     dht_bind_host: '0.0.0.0',
     dht_bind_port: 8794,
     dht_max_message_bytes: 16 * 1024 * 1024, // store-message bound (datom segments are whole d5 files)
+    // P2P sync over the DHT: pull missing segments from peers instead of the hub.
+    sync_enabled: true,
+    sync_pull_from_peers: true,
+    sync_peers_limit: 16,
+    sync_pull_batch: 4,
   };
 }
 
@@ -356,6 +361,32 @@ function daemonLoop(cfg, st) {
       activeInfo = r.body;
       // make the local disk match the hub's active plan (inflate / compress)
       replica.reconcile(cfg.copy_dir, activeInfo.shards, { log: (...a) => log(...a) });
+      let dht_pulled = 0;
+      // P2P pull: for assigned shards we don't hold locally, fetch missing
+      // segment bytes from the DHT instead of waiting for another hub pass.
+      if (dhtUp() && dht && typeof dht.pullSegment === 'function') {
+        try {
+          const missing = replica.missingSegments(cfg.copy_dir, activeInfo.shards);
+          const batch = Math.max(0, Number(cfg.sync_pull_batch) || 4);
+          for (const { hash, shard } of missing.slice(0, batch)) {
+            const addr = 'blake3-' + hash;
+            const body = dht.pullSegment(dhtState.handle, addr);
+            if (body == null) continue;
+            try {
+              const segDir = path.join(cfg.copy_dir, 'segments');
+              fs.mkdirSync(segDir, { recursive: true });
+              const target = path.join(segDir, `${hash}.json`);
+              const tmp = path.join(segDir, `.${hash}.json.tmp`);
+              fs.writeFileSync(tmp, body);
+              fs.renameSync(tmp, target);
+              dht_pulled++;
+              dhtState.announced.add(addr);
+              log('dht pulled', hash.slice(0, 12), 'shard', shard);
+            } catch (e) { log('dht pull write error', hash.slice(0, 12), e.message); }
+          }
+          if (dht_pulled) replica.reconcile(cfg.copy_dir, activeInfo.shards, { log: (...a) => log(...a) });
+        } catch (e) { log('dht pull error', e.message); }
+      }
       const si = storageInfo(cfg);
       if (si.over) log(`storage over cap: ${(si.used_bytes / 1e6).toFixed(1)} MB used > ${si.cap_mb} MB cap — lower the copy or raise storage_mb`);
       if (dhtUp()) dhtAnnounceActive();
@@ -617,6 +648,13 @@ function cmdMetrics(cfg) {
   else console.log(`  ${C.bold}copy${C.reset}      ${C.gray}none locally${C.reset}`);
   if (rs) console.log(`  ${C.bold}replica${C.reset}   ${C.cyan}${rs.active_datoms}${C.reset} active datoms (${rs.active_shards.length}/${rs.N} shards, ${(rs.active_bytes / 1e6).toFixed(1)} MB)  ${C.gray}inactive ${(rs.inactive_bytes / 1e6).toFixed(1)} MB compressed${C.reset}`);
   else console.log(`  ${C.bold}replica${C.reset}   ${C.gray}none${C.reset}`);
+  {
+    const enabled = !!cfg.sync_enabled;
+    const missing = syncMissingCount(cfg);
+    const peers = cfg.dht_peers && String(cfg.dht_peers).trim() !== '';
+    const pull = cfg.sync_pull_from_peers !== false;
+    console.log(`  ${C.bold}sync${C.reset}      ${C.gray}enabled ${enabled ? C.green + 'on' : 'off'}${C.reset} · missing ${missing == null ? '—' : missing} · peers ${peers ? 'yes' : 'no'} · pull-from-peers ${pull ? 'on' : 'off'}`);
+  }
   const capTxt = si.cap_mb > 0 ? `${fmtMb(si.cap_mb)} cap` : 'unlimited';
   const overTxt = si.over ? ` ${C.red}⚠ over${C.reset}` : ` ${C.gray}· under${C.reset}`;
   console.log(`  ${C.bold}storage${C.reset}   ${C.cyan}${capTxt}${C.reset}${overTxt} ${C.gray}· ${(si.used_bytes / 1e6).toFixed(1)} MB used${C.reset}`);
@@ -635,6 +673,13 @@ function cmdStatus(cfg) {
   const rs = cfg.copy_dir ? replicaStats(cfg.copy_dir) : null;
   if (rs) console.log(`${C.bold}active${C.reset}    ${C.cyan}${rs.active_datoms}${C.reset} datoms (${rs.active_shards.length}/${rs.N} shards, ${(rs.active_bytes / 1e6).toFixed(1)} MB)  ${C.gray}inactive ${(rs.inactive_bytes / 1e6).toFixed(1)} MB compressed${C.reset}`);
   else console.log(`${C.bold}datoms${C.reset}    ${C.gray}none locally${C.reset}`);
+  {
+    const enabled = !!cfg.sync_enabled;
+    const missing = syncMissingCount(cfg);
+    const peers = cfg.dht_peers && String(cfg.dht_peers).trim() !== '';
+    const missTxt = missing == null ? '—' : missing;
+    console.log(`${C.bold}sync${C.reset}      ${enabled ? C.green + 'on' : C.gray + 'off'}${C.reset}  ${C.gray}missing ${missTxt} · peers ${peers ? `configured (${(dht ? (dht.parsePeers(cfg.dht_peers) || []).length : 0)})` : 'none'}${C.reset}`);
+  }
   console.log(`${C.bold}storage${C.reset}   ${storageLine(cfg)}`);
   const dhtLine = dhtStatusLine(cfg);
   if (dhtLine) console.log(`${C.bold}dht${C.reset}       ${dhtLine}`);
@@ -709,13 +754,30 @@ function ownDhtAddr(cfg) {
   return ip ? `${ip}:${port}` : null;
 }
 
+// Missing-segment count for this node's active shard set (sync state). Null
+// when it cannot be determined (no copy dir, no replica plan). Purely local.
+function syncMissingCount(cfg) {
+  if (!cfg.copy_dir) return null;
+  try {
+    const rs = replicaStats(cfg.copy_dir);
+    const shards = (rs && rs.active_shards) || [];
+    return replica.missingSegments(cfg.copy_dir, shards).length;
+  } catch { return null; }
+}
+
 function dhtStatusLine(cfg) {
   if (!cfg.dht_enabled) return `${C.gray}disabled${C.reset}`;
   const store = cfg.dht_store;
   if (!store || !fs.existsSync(store)) return `${C.gray}no store yet (${store || 'unset'})${C.reset}`;
   try {
     const st = JSON.parse(fs.readFileSync(path.join(path.dirname(store), 'dht.json'), 'utf8'));
-    return `${C.cyan}${String(st.node_id || '').slice(0, 12)}${C.reset} ${C.gray}peers ${st.peers || 0} · ack ${st.ack_peers || 2} · announced ${st.announced || 0}${C.reset}` + (st.refusal ? ` ${C.red}REFUSED ${JSON.stringify(st.refusal)}${C.reset}` : '');
+    let hint = '';
+    try {
+      const enabled = !!cfg.sync_enabled;
+      const missing = syncMissingCount(cfg);
+      hint = ` ${C.gray}· sync ${enabled ? 'on' : 'off'}${missing == null ? '' : ' · missing ' + missing}${C.reset}`;
+    } catch { hint = ''; }
+    return `${C.cyan}${String(st.node_id || '').slice(0, 12)}${C.reset} ${C.gray}peers ${st.peers || 0} · ack ${st.ack_peers || 2} · announced ${st.announced || 0}${C.reset}` + hint + (st.refusal ? ` ${C.red}REFUSED ${JSON.stringify(st.refusal)}${C.reset}` : '');
   } catch { return `${C.gray}store present (${store})${C.reset}`; }
 }
 
@@ -918,6 +980,7 @@ async function cmdConfigure(cfg) {
   // directly (no prompts) — handy for scripts and for a fresh clone.
   const fHub = flag('hub'), fLabel = flag('label'), fCopy = flag('copy'), fHb = flag('heartbeat');
   const fDhtPeers = flag('dht-peers'), fDhtPort = flag('dht-port'), fDhtStore = flag('dht-store'), fDhtPublish = flag('dht-publish'), fDhtMaxMb = flag('dht-max-message-bytes');
+  const fSyncEnabled = flag('sync-enabled'), fSyncPull = flag('sync-pull-from-peers'), fSyncLimit = flag('sync-peers-limit'), fSyncBatch = flag('sync-pull-batch');
   const fStorage = flag('storage');
   if (fStorage !== undefined) {
     const mb = parseStorageMb(fStorage);
@@ -928,7 +991,8 @@ async function cmdConfigure(cfg) {
     return cfg;
   }
   if (fHub !== undefined || fLabel !== undefined || fCopy !== undefined || fHb !== undefined ||
-      fDhtPeers !== undefined || fDhtPort !== undefined || fDhtStore !== undefined || fDhtPublish !== undefined || fDhtMaxMb !== undefined) {
+      fDhtPeers !== undefined || fDhtPort !== undefined || fDhtStore !== undefined || fDhtPublish !== undefined || fDhtMaxMb !== undefined ||
+      fSyncEnabled !== undefined || fSyncPull !== undefined || fSyncLimit !== undefined || fSyncBatch !== undefined) {
     cfg = { ...cfg,
       ...(fHub !== undefined ? { hub: fHub } : {}),
       ...(fLabel !== undefined ? { label: fLabel } : {}),
@@ -939,6 +1003,10 @@ async function cmdConfigure(cfg) {
       ...(fDhtStore !== undefined ? { dht_store: expandHome(fDhtStore) } : {}),
       ...(fDhtPublish !== undefined ? { dht_publish: fDhtPublish !== 'false' && fDhtPublish !== '0' } : {}),
       ...(fDhtMaxMb !== undefined ? { dht_max_message_bytes: Number(fDhtMaxMb) } : {}),
+      ...(fSyncEnabled !== undefined ? { sync_enabled: fSyncEnabled !== 'false' && fSyncEnabled !== '0' } : {}),
+      ...(fSyncPull !== undefined ? { sync_pull_from_peers: fSyncPull !== 'false' && fSyncPull !== '0' } : {}),
+      ...(fSyncLimit !== undefined ? { sync_peers_limit: Number(fSyncLimit) } : {}),
+      ...(fSyncBatch !== undefined ? { sync_pull_batch: Number(fSyncBatch) } : {}),
     };
     saveConfig(cfg);
     const st = nodeIdentity(cfg);
@@ -964,11 +1032,19 @@ async function cmdConfigure(cfg) {
   const copy = await ask('Datom copy dir (blank = none)', cfg.copy_dir || '');
   const hb = await ask('Heartbeat ms', String(cfg.heartbeat_ms));
   const stStr = await ask('Storage cap for the replica (e.g. 2GB; 0/blank = unlimited)', Number(cfg.storage_mb) > 0 ? fmtMb(Number(cfg.storage_mb)) : '0');
+  const syncEnabled = await ask('Sync enabled? (true/false)', String(cfg.sync_enabled !== false));
+  const syncPull = await ask('Pull missing segments from peers? (true/false)', String(cfg.sync_pull_from_peers !== false));
+  const syncLimit = await ask('Sync peers limit', String(cfg.sync_peers_limit));
+  const syncBatch = await ask('Sync pull batch size', String(cfg.sync_pull_batch));
   const dhtPeers = await ask('DHT bootstrap peers host:port,host:port (blank = solo)', cfg.dht_peers || '');
   const dhtPort = await ask('DHT UDP port', String(cfg.dht_bind_port));
   const dhtPublish = await ask('DHT publish? (true/false)', String(cfg.dht_publish !== false));
   cfg = { ...cfg, hub, label, copy_dir: expandHome(copy), heartbeat_ms: Number(hb) || 20000,
           storage_mb: Number.isNaN(parseStorageMb(stStr)) ? (Number(cfg.storage_mb) || 0) : parseStorageMb(stStr),
+          sync_enabled: !(syncEnabled === 'false' || syncEnabled === '0'),
+          sync_pull_from_peers: !(syncPull === 'false' || syncPull === '0'),
+          sync_peers_limit: Number(syncLimit) || cfg.sync_peers_limit,
+          sync_pull_batch: Number(syncBatch) || cfg.sync_pull_batch,
           dht_peers: dhtPeers, dht_bind_port: Number(dhtPort) || 8794, dht_publish: !(dhtPublish === 'false' || dhtPublish === '0') };
   saveConfig(cfg);
   const st = nodeIdentity(cfg);
@@ -1093,6 +1169,64 @@ function onboardingApi(cfg) {
   };
 }
 
+// `datom-maps-node sync` — build the copy manifest (via sync-manifest.mjs) and
+// optionally materialize + announce it on the DHT. Local-only and safe when the
+// bundle is incomplete (no sync-manifest.mjs) or the bridge is missing
+// (Node < 22 / dht.mjs absent): it degrades instead of throwing.
+async function cmdSync(cfg) {
+  const s = copyStats(cfg.copy_dir);
+  if (!s) {
+    console.log(`${C.yellow}no local copy to manifest${C.reset} — set copy_dir (downloaded via \`datoms\`) first`);
+    return;
+  }
+
+  let syncMan = null;
+  try { syncMan = await import('./sync-manifest.mjs'); } catch { /* module not present yet (bundle sync) */ }
+
+  let manifest = null;
+  try {
+    manifest = syncMan
+      ? syncMan.buildManifest(cfg.copy_dir, { head: s.head, shards: cfg.shards || 16 })
+      : { format: 'datom-copy-manifest', version: 1, head: s.head, count: s.datoms, generated_at: new Date().toISOString(), segments: {} };
+  } catch (e) {
+    console.log(`${C.yellow}manifest build failed: ${e.message}${C.reset} (local summary only)`);
+  }
+
+  const segCount = manifest && manifest.segments ? Object.keys(manifest.segments).length : s.segments;
+  const shardN = cfg.shards || 16;
+  console.log(`${C.bold}copy manifest${C.reset}`);
+  console.log(`  head       ${C.cyan}${String(s.head || '(none)').slice(0, 28)}${s.head ? '…' : ''}${C.reset}`);
+  if (!syncMan) console.log(`  ${C.gray}sync-manifest.mjs not present — full manifest unavailable (run \`bundle\`)${C.reset}`);
+  console.log(`  segments   ${C.green}${segCount}${C.reset}   ${C.gray}shards ${shardN}${C.reset}`);
+  if (manifest && manifest.segments) {
+    const ids = Object.keys(manifest.segments).slice(0, 3);
+    for (const id of ids) console.log(`             ${C.gray}${id} → shard ${manifest.segments[id]}${C.reset}`);
+    if (ids.length < segCount) console.log(`             ${C.gray}… ${segCount - ids.length} more${C.reset}`);
+  }
+
+  // Materialize + announce the manifest root when both the bridge and a peer
+  // are configured; otherwise report local-only. Never breaks on any error.
+  const peers = dht ? (dht.parsePeers(cfg.dht_peers) || []) : [];
+  if (!dht || !dht.bridge() || !peers.length || !manifest) {
+    const why = !manifest ? 'no manifest' : !dht ? 'dht.mjs missing (Node < 22 bundle)' : !dht.bridge() ? (dht.bridgeError() || 'bridge unavailable') : 'no DHT peers (solo)';
+    console.log(`  ${C.gray}p2p: local only — ${why}${C.reset}`);
+    return;
+  }
+  try {
+    const h = dht.open(cfg);
+    if (!h) { console.log(`  ${C.gray}p2p: could not open DHT store (local only)${C.reset}`); return; }
+    try {
+      const root = syncMan && typeof syncMan.publishManifest === 'function'
+        ? syncMan.publishManifest(manifest, (json) => dht.serveSegment(h.handle, json))
+        : dht.serveSegment(h.handle, JSON.stringify(manifest));
+      if (root) console.log(`  ${C.green}✓ published${C.reset}  blake3 root ${C.cyan}${root}${C.reset}`);
+      else console.log(`  ${C.yellow}p2p publish returned no address${C.reset}`);
+    } finally { dht.close(h.handle); }
+  } catch (e) {
+    console.log(`  ${C.yellow}p2p publish failed: ${e.message}${C.reset} — ${C.gray}manifest built locally only${C.reset}`);
+  }
+}
+
 async function runOnboarding(cfg) {
   if (!onboarding) {
     // Old install without onboarding.mjs: fall back to the plain config UI.
@@ -1166,6 +1300,7 @@ ${C.bold} data${C.reset}
   ${C.cyan}d${C.reset}  datoms ${C.gray}· download / offer / clear the map copy${C.reset}
   ${C.cyan}h${C.reset}  dht    ${C.gray}· dao.jing.dht status${C.reset}
   ${C.cyan}b${C.reset}  bundle ${C.gray}· sync the node bundle from the hub${C.reset}
+  ${C.cyan}y${C.reset}  sync   ${C.gray}· build + publish the copy manifest${C.reset}
 
 ${C.bold} node${C.reset}
   ${C.cyan}n${C.reset}  name   ${C.gray}· rename this node${C.reset}
@@ -1192,6 +1327,7 @@ ${C.bold} node${C.reset}
       else if (c === 'd' || c === '6') await cmdDatoms(cfg);
       else if (c === 'h' || c === '9') await cmdDht(cfg, []);
       else if (c === 'b') await cmdBundle(cfg);
+      else if (c === 'y') { await cmdSync(cfg); await ask('\n[enter] '); }
       else if (c === 'n') cfg = await cmdRename(cfg);
       else if (c === 'm') { cmdMetrics(cfg); await ask('\n[enter] '); }
       else if (c === 'w') { cfg = await runOnboarding(cfg); }
@@ -1239,6 +1375,7 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'dht') await cmdDht(cfg, argv.slice(1));
   else if (cmd === 'peers') await cmdPeers(cfg);
   else if (cmd === 'bundle') await cmdBundle(cfg);
+  else if (cmd === 'sync') await cmdSync(cfg);
   else if (cmd === 'status') cmdStatus(cfg);
   else if (cmd === 'metrics') cmdMetrics(cfg);
   else if (cmd === 'logs') cmdLogs();
@@ -1263,6 +1400,7 @@ if (argv.includes('--daemon')) {
   ping           hub + node + dht reachability
   peers          DHT peers: ip:port, node id, label, state
   bundle         sync the node bundle from the hub
+  sync           build the copy manifest (and publish it on the DHT)
   update         self-update from the hub (shows the new version's notes)
   changelog [v]  what changed — all versions, or one version's notes
   version        print the version

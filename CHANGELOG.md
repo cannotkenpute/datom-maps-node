@@ -4,6 +4,27 @@ All notable changes to `datom-maps-node` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.9.0] — 2026-12-19
+
+### Added
+- **`sync` command** (`datom-maps-node sync`): publishes a copy summary plus a
+  content-addressed copy manifest over dao.jing.dht, announcing the replica
+  as a single root so peers can discover the whole topology.
+- **P2P segment pull**: when a node takes over a shard, it fetches missing
+  segments from peers over the DHT (blake3-verified) instead of re-downloading
+  the whole chain from the hub.
+- **Copy-manifest module** (`sync-manifest.mjs`): describes the entire replica
+  (`format`, `version`, `head`, `count`, `generated_at`, and a `segments`
+  hash-to-shard map) as one announceable root.
+- **Sync config keys**: `sync_enabled`, `sync_pull_from_peers`,
+  `sync_peers_limit`, `sync_pull_batch`.
+
+### Changed
+- **`status` / `metrics`** now surface sync and missing-segment state alongside
+  the existing replica and DHT stats.
+- **`dht.mjs` `get()`** verifies the returned content against its content
+  address before accepting it.
+
 ## [0.8.0] — 2026-12-19
 
 ### Added
