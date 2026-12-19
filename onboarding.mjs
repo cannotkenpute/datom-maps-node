@@ -50,7 +50,7 @@ export function makePrompter(stream = process.stdin, out = process.stdout) {
     const a = (await ask(`${q} ${def ? '(Y/n)' : '(y/N)'}`, def ? 'y' : 'n')).toLowerCase();
     return a === 'y' || a === 'yes' || a === '1' || a === 'true';
   };
-  return { ask, yes, close: () => rl.close() };
+  return { ask, yes, close: () => rl.close(), out };
 }
 
 function expandHome(p) {
@@ -69,12 +69,12 @@ export function cleanName(s) {
 }
 
 // Ask for a name until it is acceptable. `defaultName` is the hint.
-export async function askName(ask, defaultName) {
+export async function askName(ask, defaultName, out = process.stdout) {
   let name = '';
   while (!name) {
     const a = await ask(`\n${C.bold}Name this node${C.reset} — shown on the hub's /nodes page`, defaultName);
     name = cleanName(a);
-    if (!name) console.log(`${C.yellow}  a name is required (something like "luna" or "garage-box")${C.reset}`);
+    if (!name) out.write(`${C.yellow}  a name is required (something like "luna" or "garage-box")${C.reset}\n`);
   }
   return name;
 }
@@ -99,14 +99,14 @@ export function parseStorageMb(s) {
 
 // Ask how much disk the node may use. Bigger caps earn a bigger share of the
 // active map data (the hub weights shard assignment by it).
-export async function askStorage(ask, cfg) {
+export async function askStorage(ask, cfg, out = process.stdout) {
   const cur = Number(cfg.storage_mb) || 0;
   const def = cur > 0 ? (cur >= 1024 ? (cur / 1024).toFixed(cur % 1024 ? 1 : 0) + 'GB' : cur + 'MB') : '0';
   for (;;) {
     const a = await ask(`\n${C.bold}Storage cap${C.reset} — how much disk this node may use for the replica (e.g. 2GB; 0 = unlimited)`, def);
     const mb = parseStorageMb(a);
     if (!Number.isNaN(mb) && mb >= 0) return mb;
-    console.log(`${C.yellow}  not a size — try 500MB, 2GB, 50GB or 0${C.reset}`);
+    out.write(`${C.yellow}  not a size — try 500MB, 2GB, 50GB or 0${C.reset}\n`);
   }
 }
 
@@ -119,12 +119,12 @@ function startsWithStdin(script, args, env = process.env) {
   });
 }
 
-// Download the map data (d5 segments) into `dest`. Returns {ok, stats}.
+// Download the map data (d5 segments) into `dest`. Returns {ok, code}.
 export async function downloadCopy(ask, hubUrl, dest, selfDir) {
   const script = path.join(selfDir, 'datom-sync.mjs');
   if (!fs.existsSync(script)) {
     console.log(`${C.red}datom-sync.mjs not found next to this install${C.reset} — cannot download`);
-    return { ok: false };
+    return { ok: false, code: -1 };
   }
   // make sure there is a manifest first: the sync prints the head it got
   console.log(`\n${C.bold}Downloading the map copy${C.reset} → ${dest}`);
@@ -135,7 +135,7 @@ export async function downloadCopy(ask, hubUrl, dest, selfDir) {
   if (code !== 0) {
     console.log(`${C.yellow}⚠ download did not finish cleanly (exit ${code})${C.reset} — the copy is still usable and re-running 'datoms' will resume it`);
   }
-  return { ok: code === 0 };
+  return { ok: code === 0, code };
 }
 
 // Stats of a copy directory (segments/datoms/bytes/head).
@@ -163,7 +163,7 @@ export function copySummary(dir) {
 //     start(cfg),          // start daemon (registers with hub)
 //     ping(cfg),           // hub reachability check -> bool
 //   }
-export async function onboard(api, { ask, yes, close }) {
+export async function onboard(api, { ask, yes, close, out }) {
   const { cfg, defaults } = api;
   const node = api.identity(cfg);
 
@@ -177,7 +177,7 @@ export async function onboard(api, { ask, yes, close }) {
   // 2. name
   const previous = cleanName(cfg.label);
   const suggested = previous && previous !== os.hostname() ? previous : (defaults.label || os.hostname());
-  const name = await askName(ask, suggested);
+  const name = await askName(ask, suggested, out);
 
   // 3. copy
   const copyDir = await askCopyDir(ask, cfg, defaults.copyDir);
@@ -196,7 +196,7 @@ export async function onboard(api, { ask, yes, close }) {
   }
 
   // 3b. storage cap — influences how many shards the hub gives this node
-  const storageMb = await askStorage(ask, cfg);
+  const storageMb = await askStorage(ask, cfg, out);
   console.log(`${C.gray}  storage cap: ${storageMb > 0 ? (storageMb >= 1024 ? (storageMb / 1024).toFixed(1) + ' GB' : storageMb + ' MB') : 'unlimited'} — a bigger cap earns a bigger share of the active map data${C.reset}`);
 
   // 4. save + register
@@ -217,5 +217,5 @@ export async function onboard(api, { ask, yes, close }) {
 
   console.log(`\n${C.green}${C.bold}done${C.reset} — node ${C.bold}${name}${C.reset} ${C.gray}(${node.node_id})${C.reset}`);
   console.log(`${C.gray}  ${hub}/nodes${C.reset}`);
-  return { hub, label: name, copy_dir: copyDir };
+  return { hub, label: name, copy_dir: copyDir, storage_mb: storageMb };
 }

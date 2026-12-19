@@ -38,6 +38,11 @@ function argAll(name) {
 }
 function arg(name, def) {
   const i = process.argv.indexOf('--' + name);
+  // NOTE: binds the immediate next token as the value regardless of whether it
+  // looks like a flag, so `--source --concurrency` (or any value equal to
+  // another flag name) mis-binds the following flag as the source URL. Parsed
+  // ad-hoc from argv (no mutation) — acceptable for this CLI; a --foo=bar form
+  // is not supported either.
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : def;
 }
 const SOURCES = argAll('source').map(s => s.replace(/\/+$/, ''));
@@ -113,10 +118,21 @@ async function main() {
       const hash = seg.hash;
       const file = path.join(OUT, 'segments', strip(hash) + '.json');
       // resume: if already on disk and valid, skip the network
+      // NOTE: resume re-validates chain linkage + datom_count only. The
+      // filename encodes the content hash (blake3-<hash>), but Node v18's
+      // crypto has no blake3, so we cannot re-hash the bytes at zero deps to
+      // detect a renamed/corrupted file — a file whose contents were swapped
+      // or tampered while keeping `prev`/`datom_count` internally consistent
+      // would still pass resume. A full-integrity mode needs an external
+      // blake3 impl or the optional --verify-hash endpoint.
       if (fs.existsSync(file)) {
         try {
           const prev = JSON.parse(fs.readFileSync(file, 'utf8'));
-          if (!verifySegment(seg, prev).length) { report.ok++; report.fromSource[fs.statSync(file).size ? 'local' : 'local'] = (report.fromSource.local || 0) + 1; continue; }
+          if (verifySegment(seg, prev).length === 0) {
+            report.ok++;
+            report.fromSource.local = (report.fromSource.local || 0) + 1;
+            continue;
+          }
         } catch {}
       }
       try {
@@ -138,9 +154,20 @@ async function main() {
   await Promise.all(Array.from({ length: Math.min(CONCURRENCY, todo.length) }, () => worker()));
 
   report.finished = new Date().toISOString();
-  report.bytes = fs.readdirSync(path.join(OUT, 'segments')).reduce((n, f) => n + fs.statSync(path.join(OUT, 'segments', f)).size, 0);
+  // Final byte tally is best-effort only: `segments` may be absent (nothing
+  // ever downloaded) or a segment may be renamed/removed by a still-listing
+  // worker. A failure to list must NOT mask a real per-segment failure below.
+  try {
+    const dir = path.join(OUT, 'segments');
+    report.bytes = fs.existsSync(dir)
+      ? fs.readdirSync(dir).reduce((n, f) => n + fs.statSync(path.join(dir, f)).size, 0)
+      : 0;
+  } catch (e) {
+    report.bytesError = String(e.message || e);
+    console.warn('warning: could not tally bytes:', e.message);
+  }
   fs.writeFileSync(path.join(OUT, 'sync.json'), JSON.stringify(report, null, 2));
-  console.log(`done: ${report.ok}/${todo.length} segments, ${(report.bytes / 1e6).toFixed(1)} MB, ${report.failed.length} failed`);
+  console.log(`done: ${report.ok}/${todo.length} segments, ${((report.bytes || 0) / 1e6).toFixed(1)} MB, ${report.failed.length} failed`);
   if (report.failed.length) { console.log('failures:'); report.failed.slice(0, 10).forEach(f => console.log(' ', f.hash, f.error)); process.exit(1); }
 }
 

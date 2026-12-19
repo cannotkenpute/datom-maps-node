@@ -41,7 +41,12 @@ export function loadReplica(dir) {
 }
 
 export function saveReplica(dir, st) {
-  fs.writeFileSync(path.join(dir, 'replica.json'), JSON.stringify(st, null, 2));
+  try {
+    fs.writeFileSync(path.join(dir, 'replica.json'), JSON.stringify(st, null, 2));
+  } catch (e) {
+    if (typeof console !== 'undefined') console.error('saveReplica: failed to write replica.json:', e.message);
+    throw e;
+  }
 }
 
 /** Enumerate segment hashes present in the replicated copy. */
@@ -79,6 +84,10 @@ function countDatoms(file) {
   try { return (JSON.parse(fs.readFileSync(file, 'utf8')).datoms || []).length; } catch { return 0; }
 }
 
+function countDatomsFromGz(file) {
+  try { return (JSON.parse(zlib.gunzipSync(fs.readFileSync(file)).toString('utf8')).datoms || []).length; } catch { return 0; }
+}
+
 /**
  * Reconcile the on-disk active/inactive state with the desired active shard
  * set. Inflates (gunzip) newly active shards, compresses the ones no longer
@@ -94,37 +103,43 @@ export function reconcile(dir, desiredShards, { log = () => {} } = {}) {
 
   const hashes = replicatedSegments(dir);
   let inflated = 0, compressed = 0, alreadyActive = 0, alreadyInactive = 0;
+  let failed = 0;
 
   for (const h of hashes) {
-    const shard = r.shards[h] != null ? r.shards[h] : shardOf(h, r.N || 8);
-    const src = path.join(dir, 'segments', h + '.json');
-    const act = path.join(activeDir, h + '.json');
-    const ina = path.join(inactiveDir, h + '.json.gz');
-    const isActive = want.has(shard);
+    try {
+      const shard = r.shards[h] != null ? r.shards[h] : shardOf(h, r.N || 8);
+      const src = path.join(dir, 'segments', h + '.json');
+      const act = path.join(activeDir, h + '.json');
+      const ina = path.join(inactiveDir, h + '.json.gz');
+      const isActive = want.has(shard);
 
-    if (isActive) {
-      if (!fs.existsSync(act)) {
-        if (fs.existsSync(ina)) {
-          // inflate from our own compressed copy (cheap path)
-          fs.writeFileSync(act, zlib.gunzipSync(fs.readFileSync(ina)));
-        } else {
-          fs.copyFileSync(src, act); // fall back to the replicated copy
-        }
-        inflated++;
-      } else alreadyActive++;
-      // inactive copy can be dropped once active
-      if (fs.existsSync(ina)) { try { fs.unlinkSync(ina); } catch {} }
-    } else {
-      if (!fs.existsSync(ina)) {
-        const buf = fs.existsSync(act) ? fs.readFileSync(act) : fs.readFileSync(src);
-        fs.writeFileSync(ina, zlib.gzipSync(buf, { level: 6 }));
-        compressed++;
-      } else alreadyInactive++;
-      if (fs.existsSync(act)) { try { fs.unlinkSync(act); } catch {} }
+      if (isActive) {
+        if (!fs.existsSync(act)) {
+          if (fs.existsSync(ina)) {
+            // inflate from our own compressed copy (cheap path)
+            fs.writeFileSync(act, zlib.gunzipSync(fs.readFileSync(ina)));
+          } else {
+            fs.copyFileSync(src, act); // fall back to the replicated copy
+          }
+          inflated++;
+        } else alreadyActive++;
+        // inactive copy can be dropped once active
+        if (fs.existsSync(ina)) { try { fs.unlinkSync(ina); } catch {} }
+      } else {
+        if (!fs.existsSync(ina)) {
+          const buf = fs.existsSync(act) ? fs.readFileSync(act) : fs.readFileSync(src);
+          fs.writeFileSync(ina, zlib.gzipSync(buf, { level: 6 }));
+          compressed++;
+        } else alreadyInactive++;
+        if (fs.existsSync(act)) { try { fs.unlinkSync(act); } catch {} }
+      }
+    } catch (e) {
+      failed++;
+      log(`reconcile: failed to process segment ${h}: ${e.message}`);
     }
   }
 
-  // stats
+  // stats — single pass, no redundant statSync; count inactive datoms too.
   let activeDatoms = 0, activeBytes = 0, inactiveBytes = 0, inactiveDatoms = 0;
   for (const h of hashes) {
     const shard = r.shards[h];
@@ -134,12 +149,23 @@ export function reconcile(dir, desiredShards, { log = () => {} } = {}) {
       if (fs.existsSync(act)) { activeDatoms += countDatoms(act); activeBytes += fs.statSync(act).size; }
     } else if (fs.existsSync(ina)) {
       inactiveBytes += fs.statSync(ina).size;
+      // decompress only to count datoms; helper swallows errors so a bad file can't abort stats
+      inactiveDatoms += countDatomsFromGz(ina);
     }
   }
   r.active = [...want].sort((a, b) => a - b);
-  r.stats = { segments: hashes.length, activeDatoms, activeBytes, inactiveBytes, activeShards: r.active.length, N: r.N || 0 };
+  r.stats = {
+    segments: hashes.length,
+    activeDatoms,
+    activeBytes,
+    inactiveDatoms,
+    inactiveBytes,
+    activeShards: r.active.length,
+    N: r.N || 0,
+    failed,
+  };
   saveReplica(dir, r);
-  log(`reconcile N=${r.N} active=[${r.active}] inflated=${inflated} compressed=${compressed} kept(active=${alreadyActive},inactive=${alreadyInactive})`);
+  log(`reconcile N=${r.N} active=[${r.active}] inflated=${inflated} compressed=${compressed} kept(active=${alreadyActive},inactive=${alreadyInactive}) failed=${failed}`);
   return r;
 }
 

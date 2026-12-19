@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.7.6';
+const VERSION = '0.8.0';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -199,7 +199,11 @@ async function ownCountry(cfg) {
   } catch {}
   try {
     const r = await fetch('http://ip-api.com/json/?fields=status,countryCode', { signal: AbortSignal.timeout(6000) });
-    const j = await r.json();
+    const cl = parseInt(r.headers.get('content-length'), 10);
+    const raw = await r.text();
+    if (Number.isFinite(cl) && cl > 65536) return null;                    // hostile/oversized body
+    if (raw.length > 65536) return null;                                   // no content-length: cap anyway
+    let j = null; try { j = JSON.parse(raw); } catch {}
     if (j && j.status === 'success' && j.countryCode) {
       fs.writeFileSync(GEO_FILE, JSON.stringify({ cc: j.countryCode, at: Date.now() }));
       return j.countryCode;
@@ -212,8 +216,11 @@ async function ownCountry(cfg) {
 // hub API
 
 async function hub(cfg, p, opts = {}) {
+  const { timeout = 20000, signal, ...rest } = opts;
+  const sig = signal || AbortSignal.timeout(timeout);
   const r = await fetch(cfg.hub.replace(/\/+$/, '') + p, {
-    ...opts,
+    ...rest,
+    signal: sig,
     headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
   });
   let j = null; try { j = await r.json(); } catch {}
@@ -248,13 +255,26 @@ function copyStats(dir) {
 // ────────────────────────────────────────────────────────────────────────
 // daemon
 
+// Is the pid in PID_FILE the node's *daemon* (not a stale/reused pid that now
+// belongs to an unrelated process)? On Linux we read /proc/<pid>/cmdline and
+// require it to include `--daemon` (how daemonLoop is started); process.kill's
+// success alone only proves the pid is alive (zombies included), not ours.
+// Non-Linux falls back to best-effort: kill(pid, 0) succeeds -> treat as ours.
 function pidAlive() {
+  let pid;
   try {
-    const pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
+    pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
     if (!pid) return null;
-    process.kill(pid, 0);
-    return pid;
   } catch { return null; }
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8');
+    // cmdline is NUL-separated; require a `--daemon` argument.
+    if (cmdline.split('\0').includes('--daemon')) return pid;
+    return null;
+  } catch {
+    // /proc unavailable (non-Linux) — best-effort, cannot verify owner.
+    try { process.kill(pid, 0); return pid; } catch { return null; }
+  }
 }
 
 function daemonLoop(cfg, st) {
@@ -582,6 +602,28 @@ function cmdLogs() {
   catch { console.log(`${C.gray}(no log yet)${C.reset}`); }
 }
 
+// `datom-maps-node metrics` (menu: m) — a compact snapshot of this node's
+// local state: identity, process, copy, replica and DHT, plus storage usage.
+function cmdMetrics(cfg) {
+  const st = nodeIdentity(cfg);
+  const pid = pidAlive();
+  const s = copyStats(cfg.copy_dir);
+  const rs = cfg.copy_dir ? replicaStats(cfg.copy_dir) : null;
+  const si = storageInfo(cfg);
+  console.log(`${C.bold}${C.cyan}metrics${C.reset}  ${C.gray}v${VERSION}${C.reset}`);
+  console.log(`  ${C.bold}node${C.reset}      ${st.node_id}  ${C.gray}(${st.label})${C.reset}`);
+  console.log(`  ${C.bold}process${C.reset}   ${pid ? `${C.green}running${C.reset} (pid ${pid})` : `${C.gray}stopped${C.reset}`}`);
+  if (s) console.log(`  ${C.bold}copy${C.reset}      ${C.green}${s.datoms}${C.reset} datoms · ${s.segments} segments · ${(s.bytes / 1e6).toFixed(1)} MB  ${C.gray}head ${String(s.head).slice(0, 20)}…${C.reset}`);
+  else console.log(`  ${C.bold}copy${C.reset}      ${C.gray}none locally${C.reset}`);
+  if (rs) console.log(`  ${C.bold}replica${C.reset}   ${C.cyan}${rs.active_datoms}${C.reset} active datoms (${rs.active_shards.length}/${rs.N} shards, ${(rs.active_bytes / 1e6).toFixed(1)} MB)  ${C.gray}inactive ${(rs.inactive_bytes / 1e6).toFixed(1)} MB compressed${C.reset}`);
+  else console.log(`  ${C.bold}replica${C.reset}   ${C.gray}none${C.reset}`);
+  const capTxt = si.cap_mb > 0 ? `${fmtMb(si.cap_mb)} cap` : 'unlimited';
+  const overTxt = si.over ? ` ${C.red}⚠ over${C.reset}` : ` ${C.gray}· under${C.reset}`;
+  console.log(`  ${C.bold}storage${C.reset}   ${C.cyan}${capTxt}${C.reset}${overTxt} ${C.gray}· ${(si.used_bytes / 1e6).toFixed(1)} MB used${C.reset}`);
+  const dhtLine = dhtStatusLine(cfg);
+  if (dhtLine) console.log(`  ${C.bold}dht${C.reset}       ${dhtLine}`);
+}
+
 function cmdStatus(cfg) {
   const st = nodeIdentity(cfg);
   const pid = pidAlive();
@@ -601,6 +643,8 @@ function cmdStatus(cfg) {
 // The node's dao.jing.dht identity/store as seen by a CLI process (read from
 // the store file's sidecar if the daemon is running, else "not running").
 // Parse a storage cap: "500" / "500MB" / "2GB" / "1.5TB" -> MB (0 = unlimited).
+// The regex's `\s*` between number and unit also accepts a space ("1.5 GB"),
+// so no separate branch is needed for that form.
 function parseStorageMb(s) {
   if (s == null) return 0;
   const m = String(s).trim().toLowerCase().match(/^([0-9]+(?:\.[0-9]+)?)\s*(tb|t|gb|g|mb|m|kb|k)?$/);
@@ -618,6 +662,8 @@ function fmtMb(mb) {
 }
 
 // Disk used by the replica (segments + active + inactive compressed), in bytes.
+// The copy dir's sibling metadata files (manifest.json, replica.json, sync.json)
+// are deliberately NOT counted — the storage cap counts replica *data* only.
 function replicaDiskBytes(dir) {
   let b = 0;
   for (const sub of ['segments', 'active', 'inactive']) {
@@ -706,8 +752,10 @@ async function syncBundle(cfg, { log = () => {} } = {}) {
   for (const f of r.body.files) {
     if (!f || !f.path || !f.url) continue;
     const rel = String(f.path);
-    if (rel.startsWith('/') || rel.split('/').includes('..')) continue;   // no traversal
+    if (rel.startsWith('/') || rel.split('/').includes('..')) continue;   // no traversal (also canonical guard below)
     const dest = path.join(nodeDir(), rel);
+    const rd = path.resolve(dest);
+    if (rd !== nodeDir() && !rd.startsWith(nodeDir() + path.sep)) continue; // reject `..`, backslash, %2e%2e, symlink escapes
     try {
       const cur = fs.existsSync(dest) ? sha256Hex(fs.readFileSync(dest)) : null;
       if (cur && f.sha256 && cur === f.sha256) { skipped++; continue; }
@@ -715,7 +763,12 @@ async function syncBundle(cfg, { log = () => {} } = {}) {
       const res = await fetch(url, { headers: { 'cache-control': 'no-cache' } });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const buf = Buffer.from(await res.arrayBuffer());
-      if (f.sha256 && sha256Hex(buf) !== f.sha256) throw new Error('sha256 mismatch');
+      if (f.size != null && Number.isFinite(Number(f.size)) && buf.length !== Number(f.size)) throw new Error(`size mismatch (got ${buf.length}, manifest ${f.size})`);
+      if (f.sha256) {
+        if (sha256Hex(buf) !== f.sha256) throw new Error('sha256 mismatch');
+      } else {
+        log('bundle file missing sha256 — accepting unverified bytes', rel);
+      }
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       const tmp = dest + '.new';
       fs.writeFileSync(tmp, buf);
@@ -1116,6 +1169,7 @@ ${C.bold} data${C.reset}
 
 ${C.bold} node${C.reset}
   ${C.cyan}n${C.reset}  name   ${C.gray}· rename this node${C.reset}
+  ${C.cyan}m${C.reset}  metrics ${C.gray}· local state snapshot: copy, replica, dht, storage${C.reset}
   ${C.cyan}w${C.reset}  setup  ${C.gray}· re-run onboarding${C.reset}
   ${C.cyan}c${C.reset}  config ${C.gray}· hub, key settings${C.reset}
   ${C.cyan}S${C.reset}  storage ${C.gray}· how much disk the node may use (affects contribution)${C.reset}
@@ -1125,7 +1179,11 @@ ${C.bold} node${C.reset}
   ${C.cyan}g${C.reset}  changelog ${C.gray}· what changed (changelog [version])${C.reset}
   ${C.cyan}i${C.reset}  info   ${C.gray}· status + last log lines${C.reset}
   ${C.cyan}q${C.reset}  quit`);
-    const c = await ask('> ');
+    // The ask promise can reject if readline throws while the interface is
+    // being torn down on close (the resolved-elsewhere handler only fires when
+    // `closed` was already set before the question). Let a rejection quit
+    // rather than crash the loop.
+    const c = await ask('> ').catch(() => 'q');
     if (c === 'q' || c === '0' || c === '') break;
     try {
       if (c === 's' || c === '1') await cmdStart(cfg);
@@ -1135,6 +1193,7 @@ ${C.bold} node${C.reset}
       else if (c === 'h' || c === '9') await cmdDht(cfg, []);
       else if (c === 'b') await cmdBundle(cfg);
       else if (c === 'n') cfg = await cmdRename(cfg);
+      else if (c === 'm') { cmdMetrics(cfg); await ask('\n[enter] '); }
       else if (c === 'w') { cfg = await runOnboarding(cfg); }
       else if (c === 'c' || c === '4') cfg = await cmdConfigure(cfg);
       else if (c === 'p' || c === '5') await cmdPing(cfg);
@@ -1181,6 +1240,7 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'peers') await cmdPeers(cfg);
   else if (cmd === 'bundle') await cmdBundle(cfg);
   else if (cmd === 'status') cmdStatus(cfg);
+  else if (cmd === 'metrics') cmdMetrics(cfg);
   else if (cmd === 'logs') cmdLogs();
   else if (cmd === 'update' || cmd === 'upgrade') await cmdUpdate(cfg);
   else if (cmd === 'changelog' || cmd === 'changes' || cmd === 'whatsnew') await cmdChangelog(cfg, argv.slice(1));
@@ -1194,6 +1254,7 @@ if (argv.includes('--daemon')) {
   stop           stop it
   restart        stop + start
   status         node, copy and dht status
+  metrics        compact local metrics: copy, replica, dht, storage
   logs           last log lines
   datoms         download / offer / clear the local map copy
   dht            dao.jing.dht status (dht get <address>)

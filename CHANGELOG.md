@@ -4,6 +4,58 @@ All notable changes to `datom-maps-node` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.8.0] — 2026-12-19
+
+### Added
+- **`metrics` command** (`datom-maps-node metrics`, menu **m**): a compact,
+  local-only snapshot of this node's state — node id + label, process
+  running/stopped, datom count / segments / bytes, the replica's active and
+  inactive shards with their datom and byte counts, the storage cap vs what
+  is actually used on disk (with an over/under readout), and the DHT node id
+  / announced count / peers. Read entirely from local state (no network
+  calls).
+
+### Changed
+- **Resilient reconciliation** (`replica.mjs`): a single corrupt or unreadable
+  segment no longer aborts the whole reconcile loop — it is logged and
+  skipped, and the rest of the batch proceeds. `inactive_datoms` is now
+  reported in the replica stats (it was computed but never surfaced).
+- **Safer process control**: `pidAlive`/`cmdStop` now verify a PID actually
+  owns a `--daemon` node process (via `/proc/<pid>/cmdline` on Linux) before
+  signalling it, so a stale or reused PID can no longer kill an unrelated
+  process.
+- **DHT hygiene** (`dht.mjs`): peer entries with an invalid port are skipped
+  instead of reaching the bridge; non-hash segment filenames are rejected
+  early; announce `seen` bookkeeping is consistent so segments are not
+  re-hashed every scan; `open()` captures failures and returns `null` rather
+  than throwing.
+- **Sync report fixes** (`datom-sync.mjs`): removed a dead stats expression;
+  the final byte tally is non-fatal, so a partial sync still prints its
+  summary and exits 1 only on real segment failures.
+
+### Fixed
+- **Onboarding `storage_mb` drop**: the wizard's return value now carries
+  `storage_mb`, so a fresh node keeps its storage cap after onboarding.
+  Prompt hints also write to the configured output stream (fixes piped/SSH
+  stdin).
+
+### Security
+- **`hub()` request timeout** (20 s default): a hung hub endpoint no longer
+  blocks heartbeat/hello indefinitely.
+- **Bundle path-traversal guard**: `syncBundle` now resolves and verifies
+  every destination stays within the install directory (catches backslash and
+  percent-encoded `..`), rejects size mismatches, and warns when a manifest
+  omits `sha256`.
+- **Bounded geo lookup**: `ownCountry` caps the upstream response size.
+
+### Docs
+- **README**: dual Node 18/22 requirements table, a sourced Troubleshooting
+  section, an environment-variables table, and menu/CLI listings corrected to
+  the current dispatch.
+- **Tests**: a zero-dependency `node:test` suite (`test/node.test.mjs`)
+  covering shard determinism, reconcile idempotency, storage parsing, peer
+  parsing, and graceful degradation when the DHT bridge is unavailable.
+
 ## [0.7.6] — 2026-12-19
 
 ### Added

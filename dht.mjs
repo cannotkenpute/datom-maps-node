@@ -24,6 +24,7 @@
 // The bridge needs Node >= 22 (it `require()`s an ESM module).
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
@@ -55,12 +56,20 @@ export function parsePeers(v) {
   const list = Array.isArray(v) ? v : String(v || '').split(',').map(s => s.trim()).filter(Boolean);
   const out = [];
   for (const item of list) {
-    if (item && typeof item === 'object' && item.host && item.port) {
-      out.push({ host: String(item.host), port: Number(item.port) });
+    if (item && typeof item === 'object' && item.host) {
+      const port = Number(item.port);
+      if (Number.isInteger(port) && port >= 0 && port <= 65535 && String(item.host).length > 0) {
+        out.push({ host: String(item.host), port });
+      }
       continue;
     }
     const m = /^([^:]+):(\d+)$/.exec(String(item));
-    if (m) out.push({ host: m[1], port: Number(m[2]) });
+    if (m) {
+      const port = Number(m[2]);
+      if (Number.isInteger(port) && port >= 0 && port <= 65535 && m[1].length > 0) {
+        out.push({ host: m[1], port });
+      }
+    }
   }
   return out;
 }
@@ -75,27 +84,32 @@ export function parsePeers(v) {
 export function open(cfg) {
   const jing = bridge();
   if (!jing) return null;
-  const storePath = cfg.dht_store || path.join(require('node:os').homedir(), '.datom', 'dht', 'store.jing');
-  fs.mkdirSync(path.dirname(storePath), { recursive: true });
-  const peers = parsePeers(cfg.dht_peers);
-  const publish = cfg.dht_publish !== false;
-  const bindHost = cfg.dht_bind_host || '0.0.0.0';
-  const bindPort = cfg.dht_bind_port != null ? Number(cfg.dht_bind_port) : 8794;
-  // The store-message bound is composition data (default 64 KiB in the
-  // bridge); datom segments are whole d5 files that can be megabytes, so the
-  // node raises it (dht_max_message_bytes, default 16 MiB).
-  const maxMessage = Number(cfg.dht_max_message_bytes) > 0 ? Number(cfg.dht_max_message_bytes) : 16 * 1024 * 1024;
-  const handle = jing.make_dht_store(storePath, { ne: peers, pe: publish, de: bindHost, ee: bindPort, mb: maxMessage });
-  return {
-    handle,
-    node_id: safe(() => jing.dht_node_id(handle)),
-    ack_peers: safe(() => jing.dht_ack_peers(handle)),
-    refusal: safe(() => jing.dht_refusal(handle)),
-    peers,
-    bind: `${bindHost}:${bindPort}`,
-    publish,
-    store: storePath,
-  };
+  try {
+    const storePath = cfg.dht_store || path.join(os.homedir(), '.datom', 'dht', 'store.jing');
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const peers = parsePeers(cfg.dht_peers);
+    const publish = cfg.dht_publish !== false;
+    const bindHost = cfg.dht_bind_host || '0.0.0.0';
+    const bindPort = cfg.dht_bind_port != null ? Number(cfg.dht_bind_port) : 8794;
+    // The store-message bound is composition data (default 64 KiB in the
+    // bridge); datom segments are whole d5 files that can be megabytes, so the
+    // node raises it (dht_max_message_bytes, default 16 MiB).
+    const maxMessage = Number(cfg.dht_max_message_bytes) > 0 ? Number(cfg.dht_max_message_bytes) : 16 * 1024 * 1024;
+    const handle = jing.make_dht_store(storePath, { ne: peers, pe: publish, de: bindHost, ee: bindPort, mb: maxMessage });
+    return {
+      handle,
+      node_id: safe(() => jing.dht_node_id(handle)),
+      ack_peers: safe(() => jing.dht_ack_peers(handle)),
+      refusal: safe(() => jing.dht_refusal(handle)),
+      peers,
+      bind: `${bindHost}:${bindPort}`,
+      publish,
+      store: storePath,
+    };
+  } catch (e) {
+    _jingErr = e instanceof Error ? e : new Error(String(e));
+    return null;
+  }
 }
 
 function safe(fn) {
@@ -126,6 +140,9 @@ export function contentHash(jsonText) {
 /** Address a segment file by its content hash (the file name is the hash). */
 export function segmentAddressOfFile(file) {
   const name = path.basename(String(file)).replace(/\.json(\.gz)?$/, '');
+  // The file name must be the blake3 content hash (32 bytes -> 64 lowercase
+  // hex chars); anything else (a stray/non-hash file) is not a valid address.
+  if (!/^[0-9a-f]{64}$/.test(name)) return null;
   return 'blake3-' + name;
 }
 
@@ -152,6 +169,7 @@ export function announceSegments(handle, segmentsDir, seen = new Set(), budget =
     if (!f.endsWith('.json')) continue;
     if (n >= budget) break;
     const addr = segmentAddressOfFile(f);
+    if (!addr) continue;
     if (seen.has(addr)) continue;
     // verify the file's content hashes to its name, then insert it into the
     // DHT byte store (materialize) so the node can serve it and the announce
@@ -160,17 +178,23 @@ export function announceSegments(handle, segmentsDir, seen = new Set(), budget =
     try {
       const text = fs.readFileSync(path.join(segmentsDir, f), 'utf8');
       const key = jing.segment_key(text);
-      if (key !== addr) continue;
+      if (key !== addr) {
+        seen.add(addr);
+        continue;
+      }
       materialized = jing.materialize(handle, text);
     } catch (e) {
       // a segment larger than the DHT store-message bound cannot be announced
       if (/exceeds max-message-bytes/.test(String(e && e.message))) {
-        seen.add(addr);
         if (stats) stats.skipped = (stats.skipped || 0) + 1;
       }
+      seen.add(addr);
       continue;
     }
-    if (materialized !== addr) continue;
+    if (materialized !== addr) {
+      seen.add(addr);
+      continue;
+    }
     try {
       jing.dht_announce(handle, addr);
       seen.add(addr);

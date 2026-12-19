@@ -31,8 +31,14 @@ cd datom-maps-node
 datom-maps-node            # first run starts the onboarding wizard
 ```
 
-Requires **Node.js 18+** (built-in `fetch`); the DHT bridge needs **Node 22+**
-(the node picks a suitable runtime on its own). Nothing else.
+| Requirement | Version | Why |
+|---|---|---|
+| **Node.js** | **18+** | built-in `fetch` (the node script itself) |
+| **Node.js for the DHT bridge** | **22+** | `dao.jing.dht` `require()`s an ESM module |
+
+There is no dual-install chore: the node picks a suitable runtime on its own
+(`nodeBin()` prefers the current runtime when it is ≥ 22, else `DATOM_NODE_BIN`,
+else a Node ≥ 22 it finds under `/opt`, `nvm`, etc.). Nothing else to install.
 
 The node is **outbound-only**: it never listens on a port. It dials the hub
 (`https://map.datom.world`) and keeps a presence heartbeat.
@@ -73,8 +79,11 @@ with `datom-maps-node name <label>`.
   n  name   · rename this node
   w  setup  · re-run onboarding
   c  config · hub, key settings
+  S  storage · how much disk the node may use (affects contribution)
   p  ping
+  P  peers  · DHT peers: ip:port, node id, state
   u  update · check the hub for a new version
+  g  changelog · what changed (changelog [version])
   i  info   · status + last log lines
   q  quit
 ```
@@ -95,8 +104,11 @@ datom-maps-node datoms        download / offer / clear the local map copy
 datom-maps-node dht           dao.jing.dht status (dht get <address>)
 datom-maps-node name [label]  rename this node
 datom-maps-node configure     hub URL, heartbeat, dht peers, storage cap (--storage 2GB; flags ok)
+datom-maps-node ping          hub + node + dht reachability
+datom-maps-node peers         DHT peers: ip:port, node id, label, state
 datom-maps-node bundle        sync the node bundle from the hub
-datom-maps-node update        self-update from the hub
+datom-maps-node update        self-update from the hub (shows the new version's notes)
+datom-maps-node changelog [v] what changed — all versions, or one version's notes
 datom-maps-node version       print the version
 ```
 
@@ -136,6 +148,16 @@ Everything lives under `~/.datom/` (override with `DATOM_NODE_HOME`):
 | `node.json` | node id, label, created_at |
 | `node.pid` | daemon pid |
 | `node.log` | daemon log |
+
+## Environment variables
+
+| Variable | Effect |
+|---|---|
+| `DATOM_NODE_HOME` | Override the node home dir (default `~/.datom`) — where `config.json`, `node.key`, `node.json`, `node.pid`, `node.log` live. |
+| `DATOM_DHT_PEERS` | DHT bootstrap peers (`host:port,host:port`), used only when `dht_peers` is not set in `config.json`. |
+| `DATOM_NODE_BIN` | Explicit Node binary to run the DHT bridge with (must be Node ≥ 22). |
+| `NVM_DIR` | `nvm` install dir searched for a Node ≥ 22 (in addition to `~/.nvm`). |
+| `DATOM_SYNC_LIMIT` | Passed as `--limit` to `datom-sync.mjs` during a copy download (cap the sync). |
 
 ## Install (optional)
 
@@ -255,6 +277,27 @@ pulled (`bundle` command, or automatically on the daemon's next start).
 The interactive menu also has **u · update**. The background daemon
 checks hourly and re-execs itself after updating, so a running node stays
 current without `git pull`.
+
+## Troubleshooting
+
+- **`⚠ hub not reachable (…)` on start** — the hub could not be reached at
+  start time; the daemon keeps retrying its heartbeat in the background, so
+  this usually clears on its own. Check your connection or `configure` a
+  different hub.
+- **`dht bridge unavailable` / `Node … is too old for the dao.jing bridge`** —
+  the DHT bridge needs Node ≥ 22. The node normally finds one on its own
+  (`nodeBin()`); if it cannot, set `DATOM_NODE_BIN` to a Node ≥ 22 binary, or
+  install Node 22.
+- **`datom-sync.mjs not found next to this install`** — only the main script
+  was fetched (an in-place update from an older version), so the copy-download
+  helper is missing. Pull the rest with `datom-maps-node bundle`.
+- **`storage over cap: … used > … cap`** — the replica uses more disk than
+  `storage_mb` allows. Either raise the cap (`datom-maps-node configure
+  --storage 2GB` / menu `S`) or clear the copy (`datom-maps-node datoms` →
+  clear).
+- **`dht bind refused` / `dht_refusal`** — the DHT bind port is already in use
+  (another process, or a second node). Change `dht_bind_port` (default `8794`)
+  via `configure` (`--dht-port`) or in `config.json`.
 
 ## License
 
