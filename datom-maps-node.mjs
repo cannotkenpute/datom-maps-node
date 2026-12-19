@@ -19,7 +19,13 @@ import crypto from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import readline from 'node:readline';
 import * as replica from './replica.mjs';
-import * as dht from './dht.mjs';
+
+// dao.jing.dht lives in dht.mjs (plus vendor/). It is loaded dynamically so a
+// node that only fetched the main script (an in-place self-update from an
+// older version) still runs: DHT is simply unavailable until the bundle is
+// pulled from the hub (`syncBundle`, and /api/version/bundle).
+let dht = null;
+try { dht = await import('./dht.mjs'); } catch { /* bundle not present yet */ }
 
 const HOME = process.env.DATOM_NODE_HOME || path.join(os.homedir(), '.datom');
 const CONFIG_FILE = path.join(HOME, 'config.json');
@@ -27,7 +33,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.6.0';
+const VERSION = '0.6.1';
 const SELF = path.resolve(process.argv[1]);
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -264,6 +270,7 @@ function daemonLoop(cfg, st) {
   // Open the dao.jing.dht store once; report its identity/refusal in the log.
   const dhtOpen = () => {
     if (!cfg.dht_enabled || dhtState.handle) return;
+    if (!dht) { log('dht module missing (dht.mjs) — run update/syncBundle'); return; }
     if (!dht.bridge()) { log('dht bridge unavailable:', dht.bridgeError() || 'unknown'); return; }
     try {
       const h = dht.open(cfg);
@@ -343,6 +350,13 @@ function daemonLoop(cfg, st) {
   };
 
   (async () => {
+    // A node upgraded in place from an older version only replaced its main
+    // script: pull the rest of the bundle (dht.mjs, replica.mjs, vendor/) and
+    // load the DHT module if it just arrived.
+    if (!dht) {
+      try { const b = await syncBundle(cfg, { log: (...a) => log(...a) }); if (b && b.fetched) { dht = await import('./dht.mjs'); log('bundle synced', b.fetched, 'files'); } }
+      catch (e) { log('bundle sync error', e.message); }
+    }
     dhtOpen();
     await beat(true);
     // Start heartbeating right away so a long offer never makes the node look
@@ -466,6 +480,7 @@ async function cmdPing(cfg) {
 // dao.jing.dht: show the node's DHT identity/status; `dht get <address>`
 // reads a segment's bytes from the local DHT store.
 async function cmdDht(cfg, args = []) {
+  if (!dht) { console.log(`${C.yellow}dht.mjs not present${C.reset} — run \`datom-maps-node update\` (or syncBundle) to pull the bundle`); return; }
   const jing = dht.bridge();
   if (!jing) { console.log(`${C.red}dht bridge unavailable:${C.reset} ${dht.bridgeError()}`); return; }
   const sub = args[0];
@@ -534,12 +549,53 @@ function semverCmp(a, b) {
 
 function sha256Hex(buf) { return crypto.createHash('sha256').update(buf).digest('hex'); }
 
+// ── update bundle ────────────────────────────────────────────────────────
+// A node is more than its main script: dht.mjs, replica.mjs and vendor/ (the
+// dao.jing bridge) ride along. /api/version/bundle lists every file with its
+// sha256; `syncBundle` fetches whatever differs (or is missing) and writes it
+// next to SELF. It is how a node updated from an older version (which only
+// fetched the main script) picks up the rest.
+
+function nodeDir() { return path.dirname(SELF); }
+
+async function syncBundle(cfg, { log = () => {} } = {}) {
+  const r = await hub(cfg, '/api/version/bundle');
+  if (!r.ok || !r.body || !Array.isArray(r.body.files)) {
+    throw new Error(`bundle manifest HTTP ${r.status}${r.body && r.body.error ? ' ' + r.body.error : ''}`);
+  }
+  const base = cfg.hub.replace(/\/+$/, '');
+  let fetched = 0, skipped = 0;
+  for (const f of r.body.files) {
+    if (!f || !f.path || !f.url) continue;
+    const rel = String(f.path);
+    if (rel.startsWith('/') || rel.split('/').includes('..')) continue;   // no traversal
+    const dest = path.join(nodeDir(), rel);
+    try {
+      const cur = fs.existsSync(dest) ? sha256Hex(fs.readFileSync(dest)) : null;
+      if (cur && f.sha256 && cur === f.sha256) { skipped++; continue; }
+      const url = f.url.startsWith('http') ? f.url : base + f.url;
+      const res = await fetch(url, { headers: { 'cache-control': 'no-cache' } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      if (f.sha256 && sha256Hex(buf) !== f.sha256) throw new Error('sha256 mismatch');
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const tmp = dest + '.new';
+      fs.writeFileSync(tmp, buf);
+      try { fs.chmodSync(tmp, 0o755); } catch {}
+      fs.renameSync(tmp, dest);
+      fetched++;
+      log('bundle file', rel, buf.length, 'bytes');
+    } catch (e) { log('bundle file error', rel, e.message); }
+  }
+  return { fetched, skipped, total: r.body.files.length, version: r.body.version };
+}
+
 // Returns {available, latest, sha256, script_url} (never throws).
 async function checkUpdate(cfg) {
   try {
     const r = await hub(cfg, '/api/version');
     if (!r.ok || !r.body || !r.body.version) return { available: false, error: r.body && r.body.error || `HTTP ${r.status}` };
-    return { available: semverCmp(r.body.version, VERSION) > 0, latest: r.body.version, sha256: r.body.sha256, script_url: r.body.script_url || '/api/version/script' };
+    return { available: semverCmp(r.body.version, VERSION) > 0, latest: r.body.version, sha256: r.body.sha256, script_url: r.body.script_url || '/api/version/script', bundle_url: r.body.bundle_url || '/api/version/bundle' };
   } catch (e) { return { available: false, error: e.message }; }
 }
 
@@ -558,7 +614,12 @@ async function applyUpdate(cfg, info) {
   fs.writeFileSync(tmp, text);
   fs.chmodSync(tmp, 0o755);
   fs.renameSync(tmp, target);
-  return { version: info.latest, bytes: Buffer.byteLength(text) };
+  // the main script is only part of the node: pull the rest (dht.mjs,
+  // replica.mjs, vendor/) so a node updated from an older version works
+  let bundle = null;
+  try { bundle = await syncBundle(cfg); }
+  catch (e) { bundle = { error: e.message }; }
+  return { version: info.latest, bytes: Buffer.byteLength(text), bundle };
 }
 
 async function cmdUpdate(cfg) {
@@ -573,6 +634,14 @@ async function cmdUpdate(cfg) {
   if (hadPid) { cmdStop(); await new Promise(r => setTimeout(r, 400)); await cmdStart(cfg); }
   console.log(`${C.gray}restart the menu/CLI to use the new version${C.reset}`);
   return true;
+}
+
+async function cmdBundle(cfg) {
+  try {
+    const b = await syncBundle(cfg, { log: (...a) => console.log(' ', ...a) });
+    console.log(`${C.green}✓ bundle synced${C.reset} ${b.fetched} fetched, ${b.skipped} up to date (${b.total} files, hub v${b.version || '?'})`);
+    return b;
+  } catch (e) { console.log(`${C.red}bundle sync failed: ${e.message}${C.reset}`); return null; }
 }
 
 // ────────────────────────────────────────────────────────────────────────
@@ -772,12 +841,13 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'ping') await cmdPing(cfg);
   else if (cmd === 'datoms') await cmdDatoms(cfg);
   else if (cmd === 'dht') await cmdDht(cfg, argv.slice(1));
+  else if (cmd === 'bundle') await cmdBundle(cfg);
   else if (cmd === 'status') cmdStatus(cfg);
   else if (cmd === 'logs') cmdLogs();
   else if (cmd === 'update' || cmd === 'upgrade') await cmdUpdate(cfg);
   else if (cmd === 'version') console.log(`datom-maps-node v${VERSION}`);
   else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(ART);
-    console.log(`\nusage: datom-maps-node [start|stop|restart|configure|ping|datoms|dht|status|logs|update|version]`);
+    console.log(`\nusage: datom-maps-node [start|stop|restart|configure|ping|datoms|dht|bundle|status|logs|update|version]`);
   } else await menu(cfg);
 }

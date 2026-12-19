@@ -166,12 +166,22 @@ The compiled `dao.jing` bridge is vendored at `vendor/jing.js` (shadow-cljs
 The hub publishes the current node script; the node can update itself:
 
 ```
-GET  /api/version         -> { ok, version, sha256, size, script_url }
-GET  /api/version/script  -> the raw datom-maps-node.mjs
+GET  /api/version           -> { ok, version, sha256, size, script_url, bundle_url }
+GET  /api/version/script    -> the raw datom-maps-node.mjs
+GET  /api/version/bundle    -> { ok, version, files: [{ path, sha256, size, url }] }
+GET  /api/version/file/<p>  -> one bundle file (dht.mjs, replica.mjs, datom-sync.mjs, vendor/…)
 ```
 
+A node is more than its main script: **`dht.mjs`, `replica.mjs` and `vendor/`
+(the dao.jing bridge) ride along as the *bundle***. `update` replaces the
+script (sha256 verified) and then syncs whatever bundle file differs. A node
+updated from an older version that only fetched the script still starts —
+`dht.mjs` is loaded dynamically and stays unavailable until the bundle is
+pulled (`bundle` command, or automatically on the daemon's next start).
+
 ```bash
-./datom-maps-node.mjs update      # check + self-replace (sha256 verified), restarts the daemon
+./datom-maps-node.mjs update      # check + self-replace (sha256 verified), sync the bundle, restart
+./datom-maps-node.mjs bundle      # pull the bundle files only (dht.mjs, replica.mjs, vendor/…)
 ./datom-maps-node.mjs version     # print local version
 ```
 
