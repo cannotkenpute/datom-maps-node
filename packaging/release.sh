@@ -67,7 +67,7 @@ ssh -o ConnectTimeout=15 sol "chmod +x /root/build-repo.sh && GNUPGHOME=/root/.d
 # 5. push the formula to the tap
 echo "== push brew formula to tap"
 TAP=$(mktemp -d)
-if gh repo clone cannotkenpute/homebrew-tap "$TAP" -q 2>/dev/null; then
+if gh repo clone cannotkenpute/homebrew-tap "$TAP" >/dev/null 2>&1; then
   mkdir -p "$TAP/Formula"
   cp "$FORMULA" "$TAP/Formula/datom-maps-node.rb"
   ( cd "$TAP" && git add -A && git -c user.name="cannotkenpute" -c user.email="24555464+cannotkenpute@users.noreply.github.com" \
@@ -79,6 +79,6 @@ rm -rf "$TAP"
 
 # 6. tag
 echo "== tag"
-git tag -f "v$VERSION" && git push -q origin "v$VERSION" && echo "   v$VERSION pushed"
+git tag -f "v$VERSION" && git push -q -f origin "v$VERSION" && echo "   v$VERSION pushed"
 
 echo "done: apt install datom-maps-node / brew install cannotkenpute/tap/datom-maps-node"
