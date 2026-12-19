@@ -413,7 +413,7 @@ function daemonLoop(cfg, st) {
     try {
       const mod = await import('./peer-server.mjs');
       if (typeof mod.startServer !== 'function') return;
-      const h = mod.startServer(cfg, {
+      const h = await mod.startServer(cfg, {
         nodeId: st.node_id,
         head: () => head,
         copyDir: cfg.copy_dir,
