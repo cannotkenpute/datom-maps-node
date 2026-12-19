@@ -97,10 +97,18 @@ const SEGMENT_FILE = /^[0-9a-f]+\.json$/i; // content hash + '.json'
 export function diffManifests(mine, theirs) {
   const mineSegs = (mine && typeof mine.segments === 'object' && mine.segments) || {};
   const theirSegs = (theirs && typeof theirs.segments === 'object' && theirs.segments) || {};
+  // Normalize keys on BOTH sides: local addresses are bare 64-hex, but manifest
+  // keys may carry a `blake3-` prefix (buildManifestV2) . Strip the prefix before
+  // comparing so a fragment we already hold is NOT re-reported as missing every
+  // pass (this was the duplicate-emission + redundant-pull bug).
+  const strip = (h) => String(h).replace(/^blake3-/, '');
+  const mineNorm = {};
+  for (const [h, v] of Object.entries(mineSegs)) mineNorm[strip(h)] = v;
   const out = [];
   for (const [hash, shard] of Object.entries(theirSegs)) {
-    if (!SEGMENT_FILE.test(hash + '.json')) continue; // defensive: skip malformed keys
-    if (!(hash in mineSegs)) out.push({ hash, shard });
+    const nk = strip(hash);
+    if (!SEGMENT_FILE.test(nk + '.json')) continue; // defensive: skip malformed keys
+    if (!(nk in mineNorm)) out.push({ hash: nk, shard });
   }
   return out;
 }
@@ -211,6 +219,10 @@ export async function gossipOnce(cfg, state, log = () => {}) {
 
     // Iterate peers, bounded by peersLimit.
     const peerList = addrs.slice(0, peersLimit);
+    // Within-pass dedup: a fragment can be "missing" from multiple peers at
+    // once; pull and emit it ONCE, not once per peer (this was the duplicate
+    // sync-event bug the reviewer flagged).
+    const pulledThisPass = new Set();
     for (const addr of peerList) {
       // Throttle: only pull up to `pullBatch` missing segments total, per pass.
       if (pulledTotal >= pullBatch) break;
@@ -235,6 +247,7 @@ export async function gossipOnce(cfg, state, log = () => {}) {
       // pull each missing hash, bounded by remaining batch budget
       for (const { hash } of missing) {
         if (pulledTotal >= pullBatch) break;
+        if (pulledThisPass.has(hash)) continue; // already pulled this pass — dedup
         try {
           const seg = (pc && typeof pc.fetchSegment === 'function')
             ? await pc.fetchSegment(addr, hash, fetchOpts)
@@ -253,6 +266,7 @@ export async function gossipOnce(cfg, state, log = () => {}) {
           fs.writeFileSync(tmp, seg.text, 'utf8');
           fs.renameSync(tmp, target);
           mineSegs[hash] = missing.find((m) => m.hash === hash)?.shard ?? 0;
+          pulledThisPass.add(hash); // dedup against other peers THIS pass
           pulledTotal++;
 
           // Emit a d5 sync fact for this verified pull. Best-effort: encode +

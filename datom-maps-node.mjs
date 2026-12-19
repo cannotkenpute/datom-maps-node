@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '1.0.5';
+const VERSION = '1.0.6';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -1566,7 +1566,7 @@ async function cmdSend(cfg, args = []) {
       const st = nodeIdentity(cfg);
       const ledgerDir = path.join(HOME, 'ledger');
       const tuples = typeof ledger.encodeSyncEvent === 'function'
-        ? ledger.encodeSyncEvent({ nodeId: st.node_id, segment: root || '', file: root || '', fromNode: st.node_id, fromAddr: '', size: buf.length, verified: true, ts: Date.now() })
+        ? ledger.encodeSyncEvent({ nodeId: st.node_id, segment: root || '', file: root || '', fromNode: st.node_id, fromAddr: '', size: buf.length, verified: true, ts: Math.floor(Date.now() / 1000) })
         : null;
       if (tuples) ledger.appendLedger(ledgerDir, tuples);
       // Also push the fact to the hub's shared ledger so it lands in the
