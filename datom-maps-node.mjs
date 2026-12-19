@@ -67,7 +67,16 @@ function loadConfig() {
   ensureHome();
   let c = {};
   try { c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch {}
-  return { ...defaultConfig(), ...c };
+  const m = { ...defaultConfig(), ...c };
+  m.copy_dir = expandHome(m.copy_dir || '');
+  return m;
+}
+
+function expandHome(p) {
+  if (typeof p !== 'string') return p;
+  if (p === '~') return os.homedir();
+  if (p.startsWith('~/')) return path.join(os.homedir(), p.slice(2));
+  return p;
 }
 
 function saveConfig(cfg) {
@@ -327,7 +336,7 @@ async function cmdConfigure(cfg) {
     cfg = { ...cfg,
       ...(fHub !== undefined ? { hub: fHub } : {}),
       ...(fLabel !== undefined ? { label: fLabel } : {}),
-      ...(fCopy !== undefined ? { copy_dir: fCopy } : {}),
+      ...(fCopy !== undefined ? { copy_dir: expandHome(fCopy) } : {}),
       ...(fHb !== undefined ? { heartbeat_ms: Number(fHb) || cfg.heartbeat_ms } : {}),
     };
     saveConfig(cfg);
@@ -353,7 +362,7 @@ async function cmdConfigure(cfg) {
   const label = await ask('Node label', cfg.label);
   const copy = await ask('Datom copy dir (blank = none)', cfg.copy_dir || '');
   const hb = await ask('Heartbeat ms', String(cfg.heartbeat_ms));
-  cfg = { ...cfg, hub, label, copy_dir: copy, heartbeat_ms: Number(hb) || 20000 };
+  cfg = { ...cfg, hub, label, copy_dir: expandHome(copy), heartbeat_ms: Number(hb) || 20000 };
   saveConfig(cfg);
   const st = nodeIdentity(cfg);
   console.log(`\n${C.green}✓ saved${C.reset}  ${C.gray}${CONFIG_FILE}${C.reset}`);

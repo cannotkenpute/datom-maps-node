@@ -28,6 +28,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
+import os from 'node:os';
 
 function argAll(name) {
   const out = [];
@@ -40,7 +41,7 @@ function arg(name, def) {
   return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : def;
 }
 const SOURCES = argAll('source').map(s => s.replace(/\/+$/, ''));
-const OUT = path.resolve(arg('out', './datoms'));
+const OUT = path.resolve(String(arg('out', './datoms')).replace(/^~(?=$|\/)/, os.homedir()));
 const CONCURRENCY = Number(arg('concurrency', '6'));
 const LIMIT = Number(arg('limit', '0'));
 
