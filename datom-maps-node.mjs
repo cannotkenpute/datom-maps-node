@@ -18,6 +18,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline';
+import * as replica from './replica.mjs';
 
 const HOME = process.env.DATOM_NODE_HOME || path.join(os.homedir(), '.datom');
 const CONFIG_FILE = path.join(HOME, 'config.json');
@@ -25,7 +26,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const SELF = path.resolve(process.argv[1]);
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -42,6 +43,8 @@ const ART = `
                          ██║╚██╗██║██║   ██║██║  ██║██╔══╝
                          ██║ ╚████║╚██████╔╝██████╔╝███████╗
                          ╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚══════╝  v${VERSION}`;
+
+const replicaStats = (dir) => replica.replicaStats(dir);
 
 const C = {
   reset: '\x1b[0m', bold: '\x1b[1m', dim: '\x1b[2m',
@@ -60,6 +63,7 @@ function defaultConfig() {
     copy_dir: '',
     heartbeat_ms: 20000,
     offer_chunk: 3000,
+    shards: 16,
   };
 }
 
@@ -216,12 +220,29 @@ function daemonLoop(cfg, st) {
       log('offered', n, 'places');
     } catch (e) { log('offer error', e.message); }
   };
+  let activeInfo = null;
+  const syncActive = async () => {
+    if (!cfg.copy_dir) return;
+    try {
+      const r = await hub(cfg, `/api/nodes/active?node_id=${encodeURIComponent(st.node_id)}&N=${cfg.shards || 16}`);
+      if (!r.ok || !r.body || !Array.isArray(r.body.shards)) return;
+      activeInfo = r.body;
+      // make the local disk match the hub's active plan (inflate / compress)
+      replica.reconcile(cfg.copy_dir, activeInfo.shards, { log: (...a) => log(...a) });
+    } catch (e) { log('active-sync error', e.message); }
+  };
   const beat = async (first) => {
     refresh();
     try {
+      const rs = cfg.copy_dir ? replica.replicaStats(cfg.copy_dir) : null;
       const body = first
-        ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'], country: await ownCountry(cfg) }
-        : { node_id: st.node_id, head, datoms };
+        ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms', 'replica'], country: await ownCountry(cfg) }
+        : { node_id: st.node_id, head, datoms,
+            active_N: (activeInfo && activeInfo.N) || (rs && rs.N) || (cfg.shards || 16),
+            active_shards: activeInfo ? activeInfo.shards : (rs && rs.active_shards) || [],
+            active_datoms: rs ? rs.active_datoms : null,
+            active_bytes: rs ? rs.active_bytes : null,
+            inactive_bytes: rs ? rs.inactive_bytes : null };
       const r = await hub(cfg, first ? '/api/nodes/hello' : '/api/nodes/heartbeat', { method: 'POST', body: JSON.stringify(body) });
       if (r.status === 404 && !first) { first = true; return beat(true); }
       if (!r.ok) log('beat error', r.status, JSON.stringify(r.body).slice(0, 120));
@@ -249,7 +270,14 @@ function daemonLoop(cfg, st) {
     // Start heartbeating right away so a long offer never makes the node look
     // offline; the offer runs in parallel.
     setInterval(() => beat(false), cfg.heartbeat_ms || 20000);
-    if (cfg.copy_dir) offer();
+    if (cfg.copy_dir) {
+      // shard plan for this copy (deterministic per segment), then sync active share
+      const r = replica.loadReplica(cfg.copy_dir);
+      if (!r) replica.planShards(cfg.copy_dir, cfg.shards || 16);
+      await syncActive();
+      offer();
+    }
+    setInterval(() => syncActive(), 60 * 1000); // follow hub scheduling
     setInterval(autoUpdate, 3600 * 1000); // hourly
     setTimeout(autoUpdate, 15 * 1000);    // check shortly after boot too
   })();
@@ -356,7 +384,9 @@ function cmdStatus(cfg) {
   console.log(`${C.bold}node${C.reset}      ${st.node_id}  ${C.gray}(${st.label})${C.reset}`);
   console.log(`${C.bold}process${C.reset}   ${pid ? `${C.green}running${C.reset} (pid ${pid})` : `${C.gray}stopped${C.reset}`}`);
   console.log(`${C.bold}hub${C.reset}       ${cfg.hub}`);
-  if (s) console.log(`${C.bold}datoms${C.reset}    ${C.green}${s.datoms}${C.reset} in ${s.segments} segments, ${(s.bytes / 1e6).toFixed(1)} MB  ${C.gray}head ${String(s.head).slice(0, 20)}…${C.reset}`);
+  if (s) console.log(`${C.bold}datoms${C.reset}    ${C.green}${s.datoms}${C.reset} stored in ${s.segments} segments, ${(s.bytes / 1e6).toFixed(1)} MB  ${C.gray}head ${String(s.head).slice(0, 20)}…${C.reset}`);
+  const rs = cfg.copy_dir ? replicaStats(cfg.copy_dir) : null;
+  if (rs) console.log(`${C.bold}active${C.reset}    ${C.cyan}${rs.active_datoms}${C.reset} datoms (${rs.active_shards.length}/${rs.N} shards, ${(rs.active_bytes / 1e6).toFixed(1)} MB)  ${C.gray}inactive ${(rs.inactive_bytes / 1e6).toFixed(1)} MB compressed${C.reset}`);
   else console.log(`${C.bold}datoms${C.reset}    ${C.gray}none locally${C.reset}`);
 }
 

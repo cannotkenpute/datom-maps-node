@@ -99,6 +99,32 @@ Everything lives under `~/.datom/` (override with `DATOM_NODE_HOME`):
 ./install.sh     # symlinks datom-maps-node and datom-maps into ~/.local/bin
 ```
 
+## Replication (active / inactive datoms)
+
+The network holds the whole datom set across many nodes. Each node keeps the
+**replicated copy** on disk, but only a share of it **active** (inflated,
+ready to serve); the rest is **inactive** (gzip-compressed, ~12% of size).
+
+- Shards: a segment belongs to `sha256(hash) % N` (default `N = 16`, `shards` in config).
+- The hub schedules active shards round-robin over the **online** nodes
+  (`GET /api/nodes/active?node_id=…&N=16`): the more nodes, the smaller each
+  node's active share (2 nodes → 8 shards each, 16 nodes → 1 each).
+- When a node goes down, the remaining ones take over its shards: the daemon
+  re-syncs every 60 s and **inflates** (gunzip) the missing shards.
+- When nodes rejoin, holders **re-compress** their excess shards.
+
+```
+copy_dir/
+  segments/<hash>.json       replicated copy (source of truth, never deleted)
+  active/<hash>.json         active (inflated) — serves reads
+  inactive/<hash>.json.gz    inactive (compressed)
+  replica.json               shard map + active set + stats
+```
+
+The heartbeat reports `active_shards`, `active_N`, `active_datoms`,
+`active_bytes`, `inactive_bytes`; `/nodes` shows **Active datoms** and
+**Inactive (compressed)** per node.
+
 ## Updates (no git needed)
 
 The hub publishes the current node script; the node can update itself:
