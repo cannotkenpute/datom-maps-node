@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.7.0';
+const VERSION = '0.7.1';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -114,7 +114,17 @@ function nodeBin() {
   const major = (bin) => { try { return Number(execFileSync(bin, ['--version'], { encoding: 'utf8' }).trim().replace(/^v/, '').split('.')[0]); } catch { return 0; } };
   if (major(process.execPath) >= 22) return process.execPath;
   if (process.env.DATOM_NODE_BIN) return process.env.DATOM_NODE_BIN;
-  for (const c of ['/opt/hive-luna/runtime/bin/node', '/usr/local/bin/node', '/usr/bin/node']) {
+  // Common places a Node >= 22 lives on a box whose default `node` is older
+  // (sol: /opt/node; luna: the hive runtime; dev boxes: nvm).
+  const candidates = ['/opt/node/bin/node', '/opt/hive-luna/runtime/bin/node', '/usr/local/bin/node', '/usr/bin/node'];
+  for (const root of [process.env.NVM_DIR, path.join(os.homedir(), '.nvm')].filter(Boolean)) {
+    try {
+      for (const v of fs.readdirSync(path.join(root, 'versions/node')).sort().reverse()) {
+        candidates.push(path.join(root, 'versions/node', v, 'bin', 'node'));
+      }
+    } catch {}
+  }
+  for (const c of candidates) {
     if (fs.existsSync(c) && major(c) >= 22) return c;
   }
   return process.execPath;
