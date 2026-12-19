@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '1.0.1';
+const VERSION = '1.0.2';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -408,11 +408,19 @@ function daemonLoop(cfg, st) {
   // running unchanged — the failure is logged once and treated as a no-op.
   const peer = { server: null, port: null };
   let peerWarned = false;
+  // Lazy manifest builder (sync-manifest.mjs) so /manifest works independently
+  // of replica.mjs — the canonical v2 manifest lives here, not in replica.
+  let _syncMan = null;
+  const loadSyncMan = async () => {
+    if (_syncMan === null) { try { _syncMan = await import('./sync-manifest.mjs'); } catch { _syncMan = false; } }
+    return _syncMan === false ? null : _syncMan;
+  };
   const startPeer = async () => {
     if (!cfg.peer_enabled || peer.server) return;
     try {
       const mod = await import('./peer-server.mjs');
       if (typeof mod.startServer !== 'function') return;
+      const syncMan = await loadSyncMan();
       const h = await mod.startServer(cfg, {
         nodeId: st.node_id,
         head: () => head,
@@ -420,7 +428,15 @@ function daemonLoop(cfg, st) {
         log: (...a) => log(...a),
         buildManifest: () => {
           // stable content-addressed manifest for the endpoint (/manifest).
-          try { return replica.buildManifest ? replica.buildManifest(cfg.copy_dir, { head, shards: cfg.shards || 16, nodeId: st.node_id }) : null; } catch { return null; }
+          // The builder lives in sync-manifest.mjs (buildManifestV2), loaded
+          // lazily so a bundle missing it still serves /health + /segment.
+          try {
+            return (syncMan && typeof syncMan.buildManifestV2 === 'function')
+              ? syncMan.buildManifestV2(cfg.copy_dir, { head, shards: cfg.shards || 16, nodeId: st.node_id, peerAddrs: [] })
+              : (replica && typeof replica.buildManifest === 'function')
+                ? replica.buildManifest(cfg.copy_dir, { head, shards: cfg.shards || 16, nodeId: st.node_id })
+                : null;
+          } catch { return null; }
         },
         shardOf: replica.shardOf,
       });
