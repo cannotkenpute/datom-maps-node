@@ -199,8 +199,10 @@ function daemonLoop(cfg, st) {
   };
   (async () => {
     await beat(true);
-    if (cfg.copy_dir) await offer();
+    // Start heartbeating right away so a long offer never makes the node look
+    // offline; the offer runs in parallel.
     setInterval(() => beat(false), cfg.heartbeat_ms || 20000);
+    if (cfg.copy_dir) offer();
   })();
   process.on('SIGTERM', () => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(0); });
   process.on('SIGINT', () => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(0); });
