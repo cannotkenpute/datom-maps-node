@@ -126,3 +126,132 @@ export async function chunkBlob(buf, chunkBytes = 16384) {
 
   return { fragments, root, manifest };
 }
+
+// ---------------------------------------------------------------------------
+// Blob persistence: fragments + a compressed full copy + an ordered manifest,
+// so any node can reassemble the whole blob given its root (see the peer-server
+// /blob/<root> route). This is the "store a compressed full copy" layer.
+// ---------------------------------------------------------------------------
+
+import fs from 'node:fs';
+import path from 'node:path';
+import zlib from 'node:zlib';
+
+/**
+ * writeBlob(copyDir, buf, {name, contentType}) ->
+ *     { root, fragments, manifest, bytes, fullCopyPath, manifestPath }
+ *
+ * Chunks `buf` into content-addressed 16 KiB fragments, writes each fragment to
+ * copyDir/segments/<64hex>.json (the peer-server layout), stores a gzip of the
+ * WHOLE buffer at copyDir/blobs/<root>.bin.gz (the compressed full copy every
+ * node keeps), and writes an ordered manifest at copyDir/blobs/<root>.json so a
+ * reader holding `root` can reconstruct the blob from any node that has it.
+ *
+ * Deterministic: identical bytes -> identical root, paths, manifest.
+ */
+export async function writeBlob(copyDir, buf, opts = {}) {
+  const chunked = await chunkBlob(buf);
+  const { root, fragments, manifest } = chunked;
+  const name = opts.name || 'blob';
+  const contentType = opts.contentType || 'application/octet-stream';
+
+  if (typeof copyDir !== 'string' || !copyDir) {
+    throw new Error('writeBlob: copyDir is required');
+  }
+
+  const segDir = path.join(copyDir, 'segments');
+  const blobDir = path.join(copyDir, 'blobs');
+  fs.mkdirSync(segDir, { recursive: true });
+  fs.mkdirSync(blobDir, { recursive: true });
+
+  // 1. Fragments — bare 64-hex filenames (peer-server /segment/<hex> layout).
+  for (const f of fragments) {
+    const hex = f.key.replace(/^blake3-/, '');
+    if (!/^[0-9a-f]{64}$/.test(hex)) continue;
+    const target = path.join(segDir, `${hex}.json`);
+    if (fs.existsSync(target)) continue; // content-addressed — already present
+    const tmp = path.join(segDir, `.${hex}.json.tmp`);
+    try { fs.writeFileSync(tmp, Buffer.from(f.base64, 'base64')); }
+    catch { /* byte buffer is what it is */ }
+    fs.renameSync(tmp, target);
+  }
+
+  // 2. Compressed full copy — gzip of the entire original buffer.
+  const gz = zlib.gzipSync(buf, { level: 9 });
+  const fullCopyPath = path.join(blobDir, `${root}.bin.gz`);
+  const gzTmp = path.join(blobDir, `.${root}.bin.gz.tmp`);
+  fs.writeFileSync(gzTmp, gz);
+  fs.renameSync(gzTmp, fullCopyPath);
+
+  // 3. Ordered manifest — everything needed to reassemble without the buffer.
+  const manifestPath = path.join(blobDir, `${root}.json`);
+  const blobManifest = {
+    protocol: PROTOCOL,
+    version: 1,
+    root,
+    name,
+    contentType,
+    size: buf.length,
+    compressedSize: gz.length,
+    count: fragments.length,
+    // Ordered fragment keys (bare 64-hex, in index order) — reassembly order.
+    keys: fragments.map((f) => f.key.replace(/^blake3-/, '')),
+    // The d5 manifest (entity/chunk datoms) for ledger interop.
+    datoms: manifest.datoms,
+  };
+  const mTmp = path.join(blobDir, `.${root}.json.tmp`);
+  fs.writeFileSync(mTmp, JSON.stringify(blobManifest));
+  fs.renameSync(mTmp, manifestPath);
+
+  return { root, fragments, manifest, bytes: buf.length, fullCopyPath, manifestPath, contentType };
+}
+
+/**
+ * reassembleBlob(copyDir, root) -> Buffer|null
+ *
+ * Reconstruct the whole blob given its root. Prefers the compressed full copy
+ * (copyDir/blobs/<root>.bin.gz, gunzipped) — every node keeps one — and FALLS
+ * BACK to concatenating the content-addressed fragments in manifest order when
+ * the full copy is absent. Returns null when the blob is unknown/unreadable.
+ */
+export function reassembleBlob(copyDir, root) {
+  if (typeof copyDir !== 'string' || !copyDir) return null;
+  if (typeof root !== 'string' || !/^[0-9a-f]{64}$/.test(root)) return null;
+
+  const blobDir = path.join(copyDir, 'blobs');
+
+  // Preferred: the compressed full copy.
+  const gzPath = path.join(blobDir, `${root}.bin.gz`);
+  try {
+    if (fs.existsSync(gzPath)) return zlib.gunzipSync(fs.readFileSync(gzPath));
+  } catch { /* corrupt gz — fall through to fragment reassembly */ }
+
+  // Fallback: read the manifest and concatenate fragments in order.
+  let manifest = null;
+  try {
+    const mj = JSON.parse(fs.readFileSync(path.join(blobDir, `${root}.json`), 'utf8'));
+    if (mj && Array.isArray(mj.keys)) manifest = mj;
+  } catch { /* no manifest */ }
+  if (!manifest) return null;
+
+  const segDir = path.join(copyDir, 'segments');
+  const chunks = [];
+  for (const hex of manifest.keys) {
+    if (!/^[0-9a-f]{64}$/.test(hex)) return null;
+    try { chunks.push(fs.readFileSync(path.join(segDir, `${hex}.json`))); }
+    catch { return null; } // a fragment is missing — can't reassemble
+  }
+  return Buffer.concat(chunks);
+}
+
+/**
+ * blobManifest(copyDir, root) -> {root, contentType, size, count, keys...}|null
+ * Read-only accessor for the stored blob manifest (peer-server /blob/<root>).
+ */
+export function blobManifest(copyDir, root) {
+  if (typeof copyDir !== 'string' || !copyDir || typeof root !== 'string' || !/^[0-9a-f]{64}$/.test(root)) return null;
+  try {
+    const mj = JSON.parse(fs.readFileSync(path.join(copyDir, 'blobs', `${root}.json`), 'utf8'));
+    return mj && mj.root === root ? mj : null;
+  } catch { return null; }
+}

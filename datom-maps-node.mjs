@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '1.0.4';
+const VERSION = '1.0.5';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -1623,9 +1623,43 @@ async function cmdSend(cfg, args = []) {
       written++;
     }
     console.log(`  served     ${C.green}${written}${C.reset} fragments written to segments/${C.gray} (${skipped} already present)${C.reset}`);
+
+    // Also persist the blob layer: a compressed full copy + an ordered manifest
+    // so any node can reassemble the whole file from its root via /blob/<root>.
+    if (blob && typeof blob.writeBlob === 'function') {
+      try {
+        const contentType = guessContentType(arg, buf);
+        const wb = await blob.writeBlob(cfg.copy_dir, buf, { name: arg === '--junk' ? 'junk' : path.basename(arg), contentType });
+        console.log(`  full copy  ${C.cyan}${path.basename(wb.fullCopyPath)}${C.reset} ${C.gray}(${wb.bytes}->${fs.statSync(wb.fullCopyPath).size} gz)${C.reset}`);
+        console.log(`  manifest   ${C.cyan}${path.basename(wb.manifestPath)}${C.reset}`);
+        console.log(`  temp url   ${C.bold}http://<peer>/blob/${wb.root}${C.reset}`);
+      } catch (e) {
+        console.log(`  ${C.yellow}blob persistence failed: ${e.message}${C.reset}`);
+      }
+    }
   } catch (e) {
     console.log(`  ${C.yellow}materialize fragments failed: ${e.message}${C.reset}`);
   }
+}
+
+// Guess a content-type for a blob before it's fragmented, so /blob/<root> can
+// serve it with the right MIME (image/jpeg etc.). Falls back to octet-stream.
+function guessContentType(arg, buf) {
+  const ext = typeof arg === 'string' ? arg.split('.').pop().toLowerCase() : '';
+  const map = {
+    jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif',
+    webp: 'image/webp', svg: 'image/svg+xml', ico: 'image/x-icon', avif: 'image/avif',
+    txt: 'text/plain; charset=utf-8', json: 'application/json', html: 'text/html',
+    pdf: 'application/pdf', mp4: 'video/mp4', mp3: 'audio/mpeg',
+  };
+  if (map[ext]) return map[ext];
+  // Fall back to magic-byte sniffing for common image formats.
+  if (buf && buf.length >= 4) {
+    if (buf[0] === 0xff && buf[1] === 0xd8) return 'image/jpeg';
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'image/png';
+    if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46) return 'image/gif';
+  }
+  return 'application/octet-stream';
 }
 
 // `datom-maps-node ledger [--since ts] [--type sync]` — read the local ledger

@@ -318,6 +318,70 @@ export function createServer(cfg, deps = {}) {
         return;
       }
 
+      // GET /blob/<root> — reassemble a whole content-addressed blob from its
+      // manifest root: returns the FULL original bytes (preferred: decompressed
+      // compressed full copy every node keeps; fallback: concatenated fragments
+      // in manifest order). This is the "temp URL" — one address that pulls all
+      // the fragments together into a single image/binary.
+      const mblob = p.match(/^\/blob\/([0-9a-f]+)$/);
+      if (req.method === 'GET' && mblob) {
+        if (token && req.headers['x-peer-token'] !== token) {
+          json(res, 401, { error: 'unauthorized' });
+          return;
+        }
+        const root = mblob[1];
+        if (!isValidHash(root)) {
+          json(res, 400, { error: 'invalid_root' });
+          return;
+        }
+        // Resolve content type from the stored manifest (default octet-stream).
+        let contentType = 'application/octet-stream';
+        try {
+          const mf = path.join(copyDir, 'blobs', `${root}.json`);
+          if (fs.existsSync(mf)) {
+            const mj = JSON.parse(fs.readFileSync(mf, 'utf8'));
+            if (mj && typeof mj.contentType === 'string') contentType = mj.contentType;
+          }
+        } catch { /* default content type */ }
+
+        let bytes = null;
+        try {
+          // Preferred: the compressed full copy every node stores.
+          const gz = path.join(copyDir, 'blobs', `${root}.bin.gz`);
+          if (fs.existsSync(gz)) bytes = zlib.gunzipSync(fs.readFileSync(gz));
+        } catch { bytes = null; }
+
+        if (bytes == null) {
+          // Fallback: concatenate fragments in manifest order.
+          try {
+            const mj = JSON.parse(fs.readFileSync(path.join(copyDir, 'blobs', `${root}.json`), 'utf8'));
+            const keys = mj && Array.isArray(mj.keys) ? mj.keys : [];
+            const chunks = [];
+            for (const hex of keys) {
+              if (!isValidHash(hex)) { chunks.length = 0; break; }
+              chunks.push(fs.readFileSync(path.join(copyDir, 'segments', `${hex}.json`)));
+            }
+            if (chunks.length) bytes = Buffer.concat(chunks);
+          } catch { bytes = null; }
+        }
+
+        if (bytes == null) {
+          notFound(res);
+          return;
+        }
+        if (bytes.length > MAX_SEGMENT_BYTES * 64) {
+          json(res, 413, { error: 'blob_too_large' });
+          return;
+        }
+        res.writeHead(200, {
+          'content-type': contentType,
+          'content-length': bytes.length,
+          'cache-control': 'no-store',
+        });
+        res.end(bytes);
+        return;
+      }
+
       notFound(res);
     };
 
