@@ -4,6 +4,15 @@ All notable changes to `datom-maps-node` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.7.5] — 2026-12-19
+
+### Added
+- **`peers` command** (`datom-maps-node peers`, menu **P**): lists the DHT
+  peers this node is configured with — `ip:port`, the peer's node id and
+  label (resolved from the hub's registry via the node's reported
+  `dht_addr` / peer list), and whether it is online — plus the node's own
+  DHT address. Heartbeats now report `dht_addr` and `dht_peers_list`.
+
 ## [0.7.4] — 2026-12-19
 
 ### Added

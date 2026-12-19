@@ -124,6 +124,7 @@ datom-maps-node status        node, copy and dht status
 datom-maps-node logs          last log lines
 datom-maps-node datoms        download / offer / clear the local map copy
 datom-maps-node dht           dao.jing.dht status (dht get <address>)
+datom-maps-node peers         DHT peers: ip:port, node id, label, state
 datom-maps-node name [label]  rename this node
 datom-maps-node configure     hub URL, heartbeat, dht peers (flags ok)
 datom-maps-node bundle        sync the node bundle from the hub

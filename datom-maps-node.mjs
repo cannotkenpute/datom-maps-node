@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.7.4';
+const VERSION = '0.7.5';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -340,7 +340,14 @@ function daemonLoop(cfg, st) {
     refresh();
     try {
       const rs = cfg.copy_dir ? replica.replicaStats(cfg.copy_dir) : null;
-      const dhtFields = dhtUp() ? { dht_node_id: dhtState.node_id, dht_announced: dhtState.announced.size, dht_peers: (dhtState.peers || []).length, dht_refusal: dhtState.refusal } : {};
+      const dhtFields = dhtUp() ? {
+        dht_node_id: dhtState.node_id, dht_announced: dhtState.announced.size,
+        dht_peers: (dhtState.peers || []).length, dht_refusal: dhtState.refusal,
+        // the peer list (host:port) and this node's own dialable address, so
+        // the hub (and the `peers` view) can map address -> node id
+        dht_peers_list: (dhtState.peers || []).map(p => `${p.host}:${p.port}`),
+        dht_addr: ownDhtAddr(cfg),
+      } : {};
       const body = first
         ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms', 'replica', ...(dhtUp() ? ['dht'] : [])], country: await ownCountry(cfg), ...dhtFields }
         : { node_id: st.node_id, head, datoms,
@@ -503,6 +510,37 @@ async function cmdPing(cfg) {
   for (const [k, v] of out) console.log(`  ${C.cyan}${k}${C.reset} → ${v}`);
 }
 
+// `datom-maps-node peers` (menu: P) — the DHT peers this node is configured
+// with: their host:port, and (from the hub's node registry, matched by each
+// node's reported dht_addr) their node id, label and state.
+async function cmdPeers(cfg) {
+  const peers = dht ? (dht.parsePeers(cfg.dht_peers) || []) : [];
+  const own = ownDhtAddr(cfg);
+  console.log(`${C.bold}peers${C.reset} (${peers.length})  ${C.gray}own ${own || 'unknown'}${C.reset}`);
+  if (!peers.length) { console.log(`  ${C.gray}none — solo (set dht_peers in config)${C.reset}`); return; }
+  let byAddr = new Map(), byPeerList = new Map(), hubNodes = [];
+  try {
+    const r = await hub(cfg, '/api/nodes');
+    hubNodes = (r.body && r.body.nodes) || [];
+    for (const n of hubNodes) {
+      if (n.dht_addr) byAddr.set(String(n.dht_addr), n);
+      for (const pa of (n.dht_peers_list || [])) if (!byPeerList.has(pa)) byPeerList.set(pa, n);
+    }
+  } catch { /* hub unreachable: show addresses only */ }
+  for (const p of peers) {
+    const addr = `${p.host}:${p.port}`;
+    let n = byAddr.get(addr) || null;
+    // fallback: a node that lists *our* address among its peers is a peer of ours
+    if (!n && own) n = byPeerList.get(own) || null;
+    if (n) {
+      const st = n.online ? `${C.green}online${C.reset}` : `${C.gray}offline${C.reset}`;
+      console.log(`  ${C.cyan}${addr.padEnd(22)}${C.reset} ${C.bold}${n.node_id}${C.reset}  ${n.label || '—'}  ${st}  ${C.gray}dht ${String(n.dht_node_id || '—').slice(0, 12)}… · ${n.dht_announced || 0} announced${C.reset}`);
+    } else {
+      console.log(`  ${C.cyan}${addr.padEnd(22)}${C.reset} ${C.gray}node id unknown (not in the hub registry)${C.reset}`);
+    }
+  }
+}
+
 // dao.jing.dht: show the node's DHT identity/status; `dht get <address>`
 // reads a segment's bytes from the local DHT store.
 async function cmdDht(cfg, args = []) {
@@ -556,6 +594,29 @@ function cmdStatus(cfg) {
 
 // The node's dao.jing.dht identity/store as seen by a CLI process (read from
 // the store file's sidecar if the daemon is running, else "not running").
+// The node's own advertised DHT address (host:port): the address a peer
+// should dial to reach this node's DHT. Prefers the bind host when it is a
+// specific address; otherwise a tailscale (100.64/10) IPv4, else the first
+// non-internal IPv4, on the DHT bind port.
+function ownDhtAddr(cfg) {
+  const port = cfg.dht_bind_port != null ? Number(cfg.dht_bind_port) : 8794;
+  const host = String(cfg.dht_bind_host || '').trim();
+  if (host && host !== '0.0.0.0' && host !== '::' && host !== '127.0.0.1') return `${host}:${port}`;
+  const ifs = os.networkInterfaces();
+  let ts = null, other = null;
+  for (const list of Object.values(ifs)) {
+    for (const a of list || []) {
+      if (a.family !== 'IPv4' || a.internal) continue;
+      const o = a.address.split('.').map(Number);
+      const tailscale = o[0] === 100 && o[1] >= 64 && o[1] <= 127;
+      if (tailscale && !ts) ts = a.address;
+      else if (!other) other = a.address;
+    }
+  }
+  const ip = ts || other;
+  return ip ? `${ip}:${port}` : null;
+}
+
 function dhtStatusLine(cfg) {
   if (!cfg.dht_enabled) return `${C.gray}disabled${C.reset}`;
   const store = cfg.dht_store;
@@ -985,6 +1046,7 @@ ${C.bold} node${C.reset}
   ${C.cyan}w${C.reset}  setup  ${C.gray}· re-run onboarding${C.reset}
   ${C.cyan}c${C.reset}  config ${C.gray}· hub, key settings${C.reset}
   ${C.cyan}p${C.reset}  ping
+  ${C.cyan}P${C.reset}  peers  ${C.gray}· DHT peers: ip:port, node id, state${C.reset}
   ${C.cyan}u${C.reset}  update ${C.gray}· check the hub for a new version${C.reset}
   ${C.cyan}g${C.reset}  changelog ${C.gray}· what changed (changelog [version])${C.reset}
   ${C.cyan}i${C.reset}  info   ${C.gray}· status + last log lines${C.reset}
@@ -1002,6 +1064,7 @@ ${C.bold} node${C.reset}
       else if (c === 'w') { cfg = await runOnboarding(cfg); }
       else if (c === 'c' || c === '4') cfg = await cmdConfigure(cfg);
       else if (c === 'p' || c === '5') await cmdPing(cfg);
+      else if (c === 'P') { await cmdPeers(cfg); await ask('\n[enter] '); }
       else if (c === 'u' || c === '8') await cmdUpdate(cfg);
       else if (c === 'g') { await cmdChangelog(cfg, []); await ask('\n[enter] '); }
       else if (c === 'i' || c === '7') { cmdStatus(cfg); console.log(); cmdLogs(); await ask('\n[enter] '); }
@@ -1040,6 +1103,7 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'ping') await cmdPing(cfg);
   else if (cmd === 'datoms') await cmdDatoms(cfg);
   else if (cmd === 'dht') await cmdDht(cfg, argv.slice(1));
+  else if (cmd === 'peers') await cmdPeers(cfg);
   else if (cmd === 'bundle') await cmdBundle(cfg);
   else if (cmd === 'status') cmdStatus(cfg);
   else if (cmd === 'logs') cmdLogs();
@@ -1061,6 +1125,7 @@ if (argv.includes('--daemon')) {
   name [label]   rename this node
   configure      hub URL, heartbeat, dht peers (non-interactive flags ok)
   ping           hub + node + dht reachability
+  peers          DHT peers: ip:port, node id, label, state
   bundle         sync the node bundle from the hub
   update         self-update from the hub (shows the new version's notes)
   changelog [v]  what changed — all versions, or one version's notes
