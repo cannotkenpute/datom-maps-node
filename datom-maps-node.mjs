@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.7.3';
+const VERSION = '0.7.4';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -653,12 +653,82 @@ async function applyUpdate(cfg, info) {
   return { version: info.latest, bytes: Buffer.byteLength(text), bundle };
 }
 
+// ── changelog ────────────────────────────────────────────────────────────
+// CHANGELOG.md ships next to the script (and in the bundle). The hub serves
+// it at /api/version/changelog so a node without the file (or checking a
+// version it doesn't have yet) can still read the notes.
+const CHANGELOG_FILE = path.join(path.dirname(SELF), 'CHANGELOG.md');
+
+// Parse a Keep-a-Changelog markdown into [{version, date, body}] (newest
+// first in the file). Section headers: "## [0.7.4] — 2026-12-19" (or "## 0.7.4").
+function parseChangelog(md) {
+  const out = [];
+  let cur = null;
+  for (const line of String(md || '').split('\n')) {
+    const m = line.match(/^##\s+\[?v?([0-9][0-9A-Za-z.+-]*)\]?(?:\s*[—–-]\s*(.*))?\s*$/);
+    if (m) {
+      cur = { version: m[1], date: (m[2] || '').trim(), lines: [] };
+      out.push(cur);
+    } else if (cur) cur.lines.push(line);
+  }
+  return out.map(s => ({ version: s.version, date: s.date, body: s.lines.join('\n').trim() }));
+}
+
+function localChangelog() {
+  try { return fs.readFileSync(CHANGELOG_FILE, 'utf8'); } catch { return null; }
+}
+
+async function fetchChangelog(cfg) {
+  try {
+    const r = await fetch(cfg.hub.replace(/\/+$/, '') + '/api/version/changelog', { headers: { 'cache-control': 'no-cache' } });
+    if (r.ok) { const t = await r.text(); if (t && t.trim()) return t; }
+  } catch {}
+  return null;
+}
+
+// `datom-maps-node changelog`         all versions (local file, else hub)
+// `datom-maps-node changelog 0.7.2`   one version's notes
+// Accepts "0.7.2" or "v0.7.2"; also "latest"/"current".
+async function cmdChangelog(cfg, args = []) {
+  const want = String(args[0] || '').replace(/^v/i, '');
+  let md = localChangelog();
+  let source = CHANGELOG_FILE;
+  if (!md) { md = await fetchChangelog(cfg); source = (cfg.hub || '') + '/api/version/changelog'; }
+  if (!md) { console.log(`${C.yellow}no changelog available${C.reset} (not in ${CHANGELOG_FILE} and the hub did not serve it)`); return; }
+  const entries = parseChangelog(md);
+  if (!entries.length) { console.log(md); return; }
+  if (!want || want === 'all') {
+    console.log(`${C.gray}${source}${C.reset}\n`);
+    console.log(md.split('\n').filter(l => !/^#\s/.test(l)).join('\n').trim());
+    return;
+  }
+  const v = want === 'latest' ? entries[0].version : want === 'current' ? VERSION : want;
+  const e = entries.find(x => x.version === v) || entries.find(x => x.version.startsWith(v));
+  if (!e) {
+    console.log(`${C.yellow}no changelog entry for v${v}${C.reset} ${C.gray}(known: ${entries.map(x => x.version).join(', ')})${C.reset}`);
+    return;
+  }
+  console.log(`${C.bold}datom-maps-node v${e.version}${C.reset}${e.date ? `  ${C.gray}${e.date}${C.reset}` : ''}`);
+  console.log(e.body);
+}
+
 async function cmdUpdate(cfg) {
   console.log(`${C.bold}checking for updates${C.reset}  ${C.gray}(local v${VERSION})${C.reset}`);
   const info = await checkUpdate(cfg);
   if (info.error) { console.log(`${C.yellow}⚠ could not check: ${info.error}${C.reset}`); return false; }
   if (!info.available) { console.log(`${C.green}✓ up to date (v${VERSION})${C.reset}  ${C.gray}hub: v${info.latest}${C.reset}`); return false; }
   console.log(`${C.cyan}new version available: v${info.latest}${C.reset} (you have v${VERSION})`);
+  // show what changed in the new version (from the hub changelog, or the
+  // local one if it got here first)
+  try {
+    const md = await fetchChangelog(cfg) || localChangelog();
+    const e = md ? parseChangelog(md).find(x => x.version === info.latest) : null;
+    if (e) {
+      console.log(`${C.gray}── v${e.version}${e.date ? ' (' + e.date + ')' : ''} ──${C.reset}`);
+      console.log(e.body);
+      console.log(`${C.gray}──${C.reset}`);
+    }
+  } catch {}
   const hadPid = pidAlive();
   const out = await applyUpdate(cfg, info);
   console.log(`${C.green}✓ updated to v${out.version}${C.reset} (${out.bytes} bytes; backup at ${SELF}.bak)`);
@@ -916,6 +986,7 @@ ${C.bold} node${C.reset}
   ${C.cyan}c${C.reset}  config ${C.gray}· hub, key settings${C.reset}
   ${C.cyan}p${C.reset}  ping
   ${C.cyan}u${C.reset}  update ${C.gray}· check the hub for a new version${C.reset}
+  ${C.cyan}g${C.reset}  changelog ${C.gray}· what changed (changelog [version])${C.reset}
   ${C.cyan}i${C.reset}  info   ${C.gray}· status + last log lines${C.reset}
   ${C.cyan}q${C.reset}  quit`);
     const c = await ask('> ');
@@ -932,6 +1003,7 @@ ${C.bold} node${C.reset}
       else if (c === 'c' || c === '4') cfg = await cmdConfigure(cfg);
       else if (c === 'p' || c === '5') await cmdPing(cfg);
       else if (c === 'u' || c === '8') await cmdUpdate(cfg);
+      else if (c === 'g') { await cmdChangelog(cfg, []); await ask('\n[enter] '); }
       else if (c === 'i' || c === '7') { cmdStatus(cfg); console.log(); cmdLogs(); await ask('\n[enter] '); }
       else console.log(`${C.gray}?${C.reset}`);
     } catch (e) { console.log(`${C.red}error: ${e.message}${C.reset}`); }
@@ -972,6 +1044,7 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'status') cmdStatus(cfg);
   else if (cmd === 'logs') cmdLogs();
   else if (cmd === 'update' || cmd === 'upgrade') await cmdUpdate(cfg);
+  else if (cmd === 'changelog' || cmd === 'changes' || cmd === 'whatsnew') await cmdChangelog(cfg, argv.slice(1));
   else if (cmd === 'version') console.log(`datom-maps-node v${VERSION}`);
   else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(ART);
@@ -989,7 +1062,8 @@ if (argv.includes('--daemon')) {
   configure      hub URL, heartbeat, dht peers (non-interactive flags ok)
   ping           hub + node + dht reachability
   bundle         sync the node bundle from the hub
-  update         self-update from the hub
+  update         self-update from the hub (shows the new version's notes)
+  changelog [v]  what changed — all versions, or one version's notes
   version        print the version
 
   with no command: the interactive menu (or onboarding on a fresh install)`);

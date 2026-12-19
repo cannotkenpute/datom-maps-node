@@ -9,7 +9,7 @@ class DatomMapsNode < Formula
 
   def install
     libexec.install "datom-maps-node.mjs", "dht.mjs", "onboarding.mjs",
-                    "replica.mjs", "datom-sync.mjs", "README.md", "LICENSE",
+                    "replica.mjs", "datom-sync.mjs", "README.md", "CHANGELOG.md", "LICENSE",
                     "vendor"
     # the node resolves its sibling .mjs files + vendor/ relative to the real
     # path of the script, so the wrapper just execs it

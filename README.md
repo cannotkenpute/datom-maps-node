@@ -127,11 +127,20 @@ datom-maps-node dht           dao.jing.dht status (dht get <address>)
 datom-maps-node name [label]  rename this node
 datom-maps-node configure     hub URL, heartbeat, dht peers (flags ok)
 datom-maps-node bundle        sync the node bundle from the hub
-datom-maps-node update        self-update from the hub
+datom-maps-node update        self-update from the hub (shows the new version's notes)
+datom-maps-node changelog [v] what changed — all versions, or one version's notes
 datom-maps-node version       print the version
 ```
 
 With no command: the interactive menu — or onboarding on a fresh install.
+
+## Changelog
+
+`datom-maps-node changelog` prints `CHANGELOG.md` (shipped with the node, or
+fetched from `https://map.datom.world/api/version/changelog`).
+`datom-maps-node changelog 0.7.2` shows one version's notes; `latest` /
+`current` work too. `update` prints the new version's notes when an update is
+available, and the menu has `g changelog`.
 
 ## How registration is automatic
 

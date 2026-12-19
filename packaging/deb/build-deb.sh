@@ -23,7 +23,7 @@ APPDIR="$STAGE/usr/lib/datom-maps-node"
 mkdir -p "$APPDIR/vendor" "$STAGE/usr/bin" "$STAGE/DEBIAN"
 
 # the node: entry script + the optional modules it loads dynamically
-for f in datom-maps-node.mjs dht.mjs onboarding.mjs replica.mjs datom-sync.mjs README.md LICENSE; do
+for f in datom-maps-node.mjs dht.mjs onboarding.mjs replica.mjs datom-sync.mjs README.md CHANGELOG.md LICENSE; do
   install -m 0644 "$ROOT/$f" "$APPDIR/$f"
 done
 chmod 0755 "$APPDIR/datom-maps-node.mjs"
