@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.7.1';
+const VERSION = '0.7.2';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -415,15 +415,18 @@ function placesFromCopy(cfg) {
   for (const f of fs.readdirSync(segDir)) {
     if (!f.endsWith('.json')) continue;
     let j; try { j = JSON.parse(fs.readFileSync(path.join(segDir, f), 'utf8')); } catch { continue; }
+    const segHash = 'blake3-' + f.replace(/\.json$/, '');
     for (const d of (j.datoms || [])) {
       if (!String(d[0]).startsWith('place:')) continue;
-      let o = byEnt.get(d[0]) || {}; o[d[1]] = d[2]; byEnt.set(d[0], o);
+      let o = byEnt.get(d[0]) || {}; o[d[1]] = d[2]; o._seg = o._seg || segHash; byEnt.set(d[0], o);
     }
   }
   const places = [];
   for (const [id, o] of byEnt) {
     const lat = Number(o.lat), lon = Number(o.lon);
-    if (Number.isFinite(lat) && Number.isFinite(lon)) places.push({ id, name: o.name || '', category: o.category || '', address: o.address || '', lat, lon });
+    // `segment` = the d5 segment holding this entity's datom — the hub maps it
+    // to the shard and to the node currently serving that shard.
+    if (Number.isFinite(lat) && Number.isFinite(lon)) places.push({ id, name: o.name || '', category: o.category || '', address: o.address || '', lat, lon, segment: o._seg || '' });
   }
   return places;
 }
