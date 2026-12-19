@@ -1,0 +1,104 @@
+# datom-maps-node
+
+An **outbound-only node** for the [datom.maps](https://map.datom.world) network.
+No ports to open, no build step — just clone and run in any Linux terminal.
+On first start it generates an ed25519 key, derives a **static node id**
+(`n1_` + 10 base32 chars), sends a hello to the hub, and the hub
+authenticates it automatically and lists it at
+<https://map.datom.world/nodes>.
+
+```
+ ██████╗  █████╗ ████████╗ ██████╗ ███╗   ███╗   ███╗   ███╗ █████╗ ██████╗ ███████╗
+ ██╔══██╗██╔══██╗╚══██╔══╝██╔═══██╗████╗ ████║   ████╗ ████║██╔══██╗██╔══██╗██╔════╝
+ ██║  ██║███████║   ██║   ██║   ██║██╔████╔██║   ██╔████╔██║███████║██████╔╝███████╗
+ ██║  ██║██╔══██║   ██║   ██║   ██║██║╚██╔╝██║   ██║╚██╔╝██║██╔══██║██╔══██╗╚════██║
+ ██████╔╝██║  ██║   ██║   ╚██████╔╝██║ ╚═╝ ██║   ██║ ╚═╝ ██║██║  ██║██║  ██║███████║
+ ╚═════╝ ╚═╝  ╚═╝   ╚═╝    ╚═════╝ ╚═╝     ╚═╝   ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝
+                         ███╗   ██╗ ██████╗ ██████╗ ███████╗
+                         ████╗  ██║██╔═══██╗██╔══██╗██╔════╝
+                         ██╔██╗ ██║██║   ██║██║  ██║█████╗
+                         ██║╚██╗██║██║   ██║██║  ██║██╔══╝
+                         ██║ ╚████║╚██████╔╝██████╔╝███████╗
+                         ╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚══════╝
+```
+
+## Quick start
+
+```bash
+git clone https://github.com/cannotkenpute/datom-maps-node.git
+cd datom-maps-node
+./datom-maps-node          # interactive menu
+```
+
+Requires **Node.js 18+** (built-in `fetch`). Nothing else.
+
+The node is **outbound-only**: it never listens on a port. It dials the hub
+(`https://map.datom.world`) and keeps a presence heartbeat.
+
+## Menu
+
+```
+ 1  start             start the node (daemon) + auto-register with the hub
+ 2  stop              stop the daemon
+ 3  restart           stop + start
+ 4  configure         set hub URL, label, datom copy dir, heartbeat
+ 5  ping endpoint     check hub /health, this node's online status, datoms head
+ 6  manage datoms     download a copy, offer it as fallback, or clear it
+ 7  status / logs     process + copy stats, recent log lines
+ 0  quit
+```
+
+The **`datom-maps`** symlink (also in this repo) opens the **configuration UI**
+directly — the same as option 4.
+
+## CLI
+
+```
+./datom-maps-node start | stop | restart | configure | ping | datoms | status | logs
+./datom-maps                 # → configuration UI (symlink)
+```
+
+## How registration is automatic
+
+1. On first run the node creates `~/.datom/node.key` (ed25519 seed, mode 600).
+2. It derives its **static node id**: `n1_` + `base32(sha256(pubkey))[0:10]`.
+   Restarting keeps the same id (the key is the truth).
+3. It sends `POST /api/nodes/hello` to the hub — sol authenticates it
+   automatically (no token, no signup) and the node appears on
+   <https://map.datom.world/nodes>.
+4. Every `heartbeat_ms` it `POST /api/nodes/heartbeat` with `{head, datoms}` —
+   the hub shows the node's **datom count** on `/nodes`.
+
+## Datoms
+
+If `copy_dir` points at a local verified copy (the output of `datom-sync.mjs`,
+e.g. from `Manage datoms → download`), the node:
+
+- reports the **number of datoms it stores** in every heartbeat, and
+- offers its **places index** to the hub as a read fallback
+  (`POST /api/nodes/offer`, chunked).
+
+When the primary datom source is unreachable, `/api/datoms/query` falls back
+to this node-offered index — slower, but the map keeps working.
+
+## State
+
+Everything lives under `~/.datom/` (override with `DATOM_NODE_HOME`):
+
+| file | purpose |
+|---|---|
+| `config.json` | hub, label, copy_dir, heartbeat |
+| `node.key` | ed25519 seed → static node id |
+| `node.json` | node id, label, created_at |
+| `node.pid` | daemon pid |
+| `node.log` | daemon log |
+
+## Install (optional)
+
+```bash
+./install.sh     # symlinks datom-maps-node and datom-maps into ~/.local/bin
+```
+
+## License
+
+Public domain — [The Unlicense](LICENSE).

@@ -1,0 +1,500 @@
+#!/usr/bin/env node
+// ╔══════════════════════════════════════════════════════════════════╗
+// ║  datom-maps-node — an outbound-only node for the datom.maps       ║
+// ║  network. No ports, no build step. Run it in any Linux terminal.  ║
+// ╚══════════════════════════════════════════════════════════════════╝
+//
+//   ./datom-maps-node            # interactive menu (start/stop/…)
+//   ./datom-maps                 # configuration UI (symlink to this file)
+//   ./datom-maps-node start|stop|restart|ping|datoms|status
+//
+// On first start the node generates an ed25519 key, derives its static id
+// (n1_ + base32(sha256(pubkey))[0:10]), sends a hello to the hub — sol
+// authenticates it automatically and it appears on https://map.datom.world/nodes.
+
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import readline from 'node:readline';
+
+const HOME = process.env.DATOM_NODE_HOME || path.join(os.homedir(), '.datom');
+const CONFIG_FILE = path.join(HOME, 'config.json');
+const STATE_FILE = path.join(HOME, 'node.json');
+const KEY_FILE = path.join(HOME, 'node.key');
+const PID_FILE = path.join(HOME, 'node.pid');
+const LOG_FILE = path.join(HOME, 'node.log');
+const VERSION = '0.2.0';
+const SELF = path.resolve(process.argv[1]);
+
+const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+const ART = `
+ ██████╗  █████╗ ████████╗ ██████╗ ███╗   ███╗   ███╗   ███╗ █████╗ ██████╗ ███████╗
+ ██╔══██╗██╔══██╗╚══██╔══╝██╔═══██╗████╗ ████║   ████╗ ████║██╔══██╗██╔══██╗██╔════╝
+ ██║  ██║███████║   ██║   ██║   ██║██╔████╔██║   ██╔████╔██║███████║██████╔╝███████╗
+ ██║  ██║██╔══██║   ██║   ██║   ██║██║╚██╔╝██║   ██║╚██╔╝██║██╔══██║██╔══██╗╚════██║
+ ██████╔╝██║  ██║   ██║   ╚██████╔╝██║ ╚═╝ ██║   ██║ ╚═╝ ██║██║  ██║██║  ██║███████║
+ ╚═════╝ ╚═╝  ╚═╝   ╚═╝    ╚═════╝ ╚═╝     ╚═╝   ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝
+                         ███╗   ██╗ ██████╗ ██████╗ ███████╗
+                         ████╗  ██║██╔═══██╗██╔══██╗██╔════╝
+                         ██╔██╗ ██║██║   ██║██║  ██║█████╗
+                         ██║╚██╗██║██║   ██║██║  ██║██╔══╝
+                         ██║ ╚████║╚██████╔╝██████╔╝███████╗
+                         ╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚══════╝  v${VERSION}`;
+
+const C = {
+  reset: '\x1b[0m', bold: '\x1b[1m', dim: '\x1b[2m',
+  cyan: '\x1b[36m', green: '\x1b[32m', yellow: '\x1b[33m', red: '\x1b[31m', magenta: '\x1b[35m', gray: '\x1b[90m',
+};
+
+// ────────────────────────────────────────────────────────────────────────
+// config + state
+
+function ensureHome() { fs.mkdirSync(HOME, { recursive: true }); }
+
+function defaultConfig() {
+  return {
+    hub: 'https://map.datom.world',
+    label: os.hostname(),
+    copy_dir: '',
+    heartbeat_ms: 20000,
+    offer_chunk: 3000,
+  };
+}
+
+function loadConfig() {
+  ensureHome();
+  let c = {};
+  try { c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch {}
+  return { ...defaultConfig(), ...c };
+}
+
+function saveConfig(cfg) {
+  ensureHome();
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(cfg, null, 2));
+}
+
+function base32(buf) {
+  let sb = '', bits = 0, val = 0;
+  for (const b of buf) { val = (val << 8) | b; bits += 8; while (bits >= 5) { sb += B32[(val >>> (bits - 5)) & 31]; bits -= 5; } }
+  if (bits > 0) sb += B32[(val << (5 - bits)) & 31];
+  return sb;
+}
+
+function loadOrCreateKey() {
+  ensureHome();
+  try { const k = fs.readFileSync(KEY_FILE, 'utf8').trim(); if (k) return k; } catch {}
+  const k = crypto.randomBytes(32).toString('base64url');
+  fs.writeFileSync(KEY_FILE, k, { mode: 0o600 });
+  return k;
+}
+
+function nodeIdFromKey(kB64) {
+  const seed = Buffer.from(kB64, 'base64url');
+  const pkcs8 = Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), seed]);
+  const priv = crypto.createPrivateKey({ key: pkcs8, format: 'der', type: 'pkcs8' });
+  const pub = crypto.createPublicKey(priv);
+  const pubRaw = pub.export({ type: 'spki', format: 'der' }).subarray(-32);
+  return 'n1_' + base32(crypto.createHash('sha256').update(pubRaw).digest()).slice(0, 10).toUpperCase();
+}
+
+function nodeIdentity(cfg) {
+  const key = loadOrCreateKey();
+  const id = nodeIdFromKey(key);
+  let st = {};
+  try { st = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')); } catch {}
+  const next = {
+    node_id: id,
+    created_at: st.created_at || new Date().toISOString(),
+    label: cfg.label || st.label || os.hostname(),
+  };
+  if (st.node_id !== next.node_id || st.label !== next.label || st.created_at !== next.created_at) {
+    ensureHome();
+    fs.writeFileSync(STATE_FILE, JSON.stringify(next, null, 2));
+  }
+  return next;
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// hub API
+
+async function hub(cfg, p, opts = {}) {
+  const r = await fetch(cfg.hub.replace(/\/+$/, '') + p, {
+    ...opts,
+    headers: { 'content-type': 'application/json', ...(opts.headers || {}) },
+  });
+  let j = null; try { j = await r.json(); } catch {}
+  return { status: r.status, ok: r.ok, body: j };
+}
+
+async function hello(cfg, st) {
+  const r = await hub(cfg, '/api/nodes/hello', {
+    method: 'POST',
+    body: JSON.stringify({ node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'] }),
+  });
+  if (!r.ok) throw new Error(`hello failed: HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  return r.body;
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// local datom copy helpers
+
+function copyStats(dir) {
+  if (!dir || !fs.existsSync(path.join(dir, 'segments'))) return null;
+  const segs = fs.readdirSync(path.join(dir, 'segments')).filter(f => f.endsWith('.json'));
+  let datoms = 0, bytes = 0, head = '';
+  for (const f of segs) {
+    const fp = path.join(dir, 'segments', f);
+    bytes += fs.statSync(fp).size;
+    try { datoms += (JSON.parse(fs.readFileSync(fp, 'utf8')).datoms || []).length; } catch {}
+  }
+  try { head = JSON.parse(fs.readFileSync(path.join(dir, 'manifest.json'), 'utf8')).head || ''; } catch {}
+  return { segments: segs.length, datoms, bytes, head };
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// daemon
+
+function pidAlive() {
+  try {
+    const pid = Number(fs.readFileSync(PID_FILE, 'utf8').trim());
+    if (!pid) return null;
+    process.kill(pid, 0);
+    return pid;
+  } catch { return null; }
+}
+
+function daemonLoop(cfg, st) {
+  // Runs in the background (started with `--daemon`). Writes a log, heartbeats,
+  // and offers the local datom index.
+  ensureHome();
+  fs.writeFileSync(PID_FILE, String(process.pid));
+  const log = (...a) => fs.appendFileSync(LOG_FILE, `[${new Date().toISOString()}] ${a.join(' ')}\n`);
+  let head = null, datoms = null;
+
+  const refresh = () => {
+    const s = copyStats(cfg.copy_dir);
+    if (s) { head = s.head; datoms = s.datoms; }
+  };
+  const offer = async () => {
+    const s = copyStats(cfg.copy_dir);
+    if (!s || !s.datoms) return;
+    try {
+      const n = await offerPlaces(cfg, st, s.head);
+      log('offered', n, 'places');
+    } catch (e) { log('offer error', e.message); }
+  };
+  const beat = async (first) => {
+    refresh();
+    try {
+      const body = first
+        ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'] }
+        : { node_id: st.node_id, head, datoms };
+      const r = await hub(cfg, first ? '/api/nodes/hello' : '/api/nodes/heartbeat', { method: 'POST', body: JSON.stringify(body) });
+      if (r.status === 404 && !first) { first = true; return beat(true); }
+      if (!r.ok) log('beat error', r.status, JSON.stringify(r.body).slice(0, 120));
+      else if (first) log('hello ok', r.body && r.body.node ? r.body.node.node_id : '');
+    } catch (e) { log('beat error', e.message); }
+  };
+  (async () => {
+    await beat(true);
+    if (cfg.copy_dir) await offer();
+    setInterval(() => beat(false), cfg.heartbeat_ms || 20000);
+  })();
+  process.on('SIGTERM', () => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(0); });
+  process.on('SIGINT', () => { try { fs.unlinkSync(PID_FILE); } catch {} process.exit(0); });
+}
+
+function placesFromCopy(cfg) {
+  const segDir = path.join(cfg.copy_dir || '', 'segments');
+  if (!cfg.copy_dir || !fs.existsSync(segDir)) return [];
+  const byEnt = new Map();
+  for (const f of fs.readdirSync(segDir)) {
+    if (!f.endsWith('.json')) continue;
+    let j; try { j = JSON.parse(fs.readFileSync(path.join(segDir, f), 'utf8')); } catch { continue; }
+    for (const d of (j.datoms || [])) {
+      if (!String(d[0]).startsWith('place:')) continue;
+      let o = byEnt.get(d[0]) || {}; o[d[1]] = d[2]; byEnt.set(d[0], o);
+    }
+  }
+  const places = [];
+  for (const [id, o] of byEnt) {
+    const lat = Number(o.lat), lon = Number(o.lon);
+    if (Number.isFinite(lat) && Number.isFinite(lon)) places.push({ id, name: o.name || '', category: o.category || '', address: o.address || '', lat, lon });
+  }
+  return places;
+}
+
+async function offerPlaces(cfg, st, head) {
+  const places = placesFromCopy(cfg);
+  if (!places.length) return 0;
+  const CHUNK = cfg.offer_chunk || 3000;
+  const total = Math.ceil(places.length / CHUNK);
+  for (let part = 0; part < total; part++) {
+    const r = await hub(cfg, '/api/nodes/offer', {
+      method: 'POST', body: JSON.stringify({ node_id: st.node_id, head, part, total, places: places.slice(part * CHUNK, (part + 1) * CHUNK) }),
+    });
+    if (!r.ok) throw new Error(`offer HTTP ${r.status} ${JSON.stringify(r.body)}`);
+  }
+  return places.length;
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// actions
+
+async function cmdStart(cfg) {
+  const pid = pidAlive();
+  if (pid) { console.log(`${C.yellow}node already running (pid ${pid})${C.reset}`); return; }
+  const st = nodeIdentity(cfg);
+  console.log(`${C.cyan}starting node ${C.bold}${st.node_id}${C.reset} ${C.gray}(${st.label})${C.reset}`);
+  const child = spawn(process.execPath, [SELF, '--daemon'], { detached: true, stdio: 'ignore', env: process.env });
+  child.unref();
+  await new Promise(r => setTimeout(r, 1200));
+  const h = await hub(cfg, '/api/nodes/hello', { method: 'POST', body: JSON.stringify({ node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms'] }) }).catch(() => null);
+  if (h && h.ok) {
+    console.log(`${C.green}✓ registered with hub${C.reset} — online as ${C.bold}${st.node_id}${C.reset}`);
+    console.log(`${C.gray}   ${cfg.hub}/nodes${C.reset}`);
+  } else {
+    console.log(`${C.yellow}⚠ hub not reachable (${cfg.hub}) — node will keep retrying in background${C.reset}`);
+  }
+}
+
+function cmdStop() {
+  const pid = pidAlive();
+  if (!pid) { console.log(`${C.gray}node not running${C.reset}`); return; }
+  try { process.kill(pid, 'SIGTERM'); } catch {}
+  try { fs.unlinkSync(PID_FILE); } catch {}
+  console.log(`${C.green}✓ stopped (pid ${pid})${C.reset}`);
+}
+
+async function cmdRestart(cfg) {
+  cmdStop();
+  await new Promise(r => setTimeout(r, 500));
+  await cmdStart(cfg);
+}
+
+async function cmdPing(cfg) {
+  const st = nodeIdentity(cfg);
+  const out = [];
+  try {
+    const h = await hub(cfg, '/health');
+    out.push([`hub ${cfg.hub}/health`, h.ok ? 'ok' : `HTTP ${h.status}`]);
+  } catch (e) { out.push([`hub ${cfg.hub}/health`, `unreachable: ${e.message}`]); }
+  try {
+    const n = await hub(cfg, `/api/nodes/${encodeURIComponent(st.node_id)}`);
+    out.push([`node ${st.node_id}`, n.ok ? (n.body.node && n.body.node.online ? 'online' : 'offline') : `HTTP ${n.status}`]);
+  } catch (e) { out.push([`node ${st.node_id}`, `error: ${e.message}`]); }
+  try {
+    const q = await hub(cfg, '/api/datoms/head');
+    out.push(['datoms head', q.ok ? String((q.body || {}).head || '').slice(0, 28) + '…' : `HTTP ${q.status}`]);
+  } catch (e) { out.push(['datoms head', `error: ${e.message}`]); }
+  console.log(`${C.bold}ping${C.reset}`);
+  for (const [k, v] of out) console.log(`  ${C.cyan}${k}${C.reset} → ${v}`);
+}
+
+function cmdLogs() {
+  try { console.log(fs.readFileSync(LOG_FILE, 'utf8').split('\n').slice(-30).join('\n')); }
+  catch { console.log(`${C.gray}(no log yet)${C.reset}`); }
+}
+
+function cmdStatus(cfg) {
+  const st = nodeIdentity(cfg);
+  const pid = pidAlive();
+  const s = copyStats(cfg.copy_dir);
+  console.log(`${C.bold}node${C.reset}      ${st.node_id}  ${C.gray}(${st.label})${C.reset}`);
+  console.log(`${C.bold}process${C.reset}   ${pid ? `${C.green}running${C.reset} (pid ${pid})` : `${C.gray}stopped${C.reset}`}`);
+  console.log(`${C.bold}hub${C.reset}       ${cfg.hub}`);
+  if (s) console.log(`${C.bold}datoms${C.reset}    ${C.green}${s.datoms}${C.reset} in ${s.segments} segments, ${(s.bytes / 1e6).toFixed(1)} MB  ${C.gray}head ${String(s.head).slice(0, 20)}…${C.reset}`);
+  else console.log(`${C.bold}datoms${C.reset}    ${C.gray}none locally${C.reset}`);
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// configuration UI (datom-maps symlink)
+
+function flag(name) {
+  const i = process.argv.indexOf('--' + name);
+  return i >= 0 && process.argv[i + 1] ? process.argv[i + 1] : undefined;
+}
+
+async function cmdConfigure(cfg) {
+  // Non-interactive: any of --hub / --label / --copy / --heartbeat sets the value
+  // directly (no prompts) — handy for scripts and for a fresh clone.
+  const fHub = flag('hub'), fLabel = flag('label'), fCopy = flag('copy'), fHb = flag('heartbeat');
+  if (fHub !== undefined || fLabel !== undefined || fCopy !== undefined || fHb !== undefined) {
+    cfg = { ...cfg,
+      ...(fHub !== undefined ? { hub: fHub } : {}),
+      ...(fLabel !== undefined ? { label: fLabel } : {}),
+      ...(fCopy !== undefined ? { copy_dir: fCopy } : {}),
+      ...(fHb !== undefined ? { heartbeat_ms: Number(fHb) || cfg.heartbeat_ms } : {}),
+    };
+    saveConfig(cfg);
+    const st = nodeIdentity(cfg);
+    console.log(`${C.green}✓ saved${C.reset}  node ${C.bold}${st.node_id}${C.reset}  hub ${cfg.hub}`);
+    return cfg;
+  }
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  // Line queue so piped stdin works as well as an interactive TTY.
+  const lines = [];
+  let waiter = null, ended = false;
+  rl.on('line', l => { if (waiter) { const w = waiter; waiter = null; w(l); } else lines.push(l); });
+  rl.on('close', () => { ended = true; if (waiter) { const w = waiter; waiter = null; w(''); } });
+  const ask = (q, def) => new Promise(res => {
+    process.stdout.write(`${q} [${def}]: `);
+    if (lines.length) return res((lines.shift() || '').trim() || def);
+    if (ended) return res(def);
+    waiter = l => res((l || '').trim() || def);
+  });
+
+  console.log(`\n${C.bold}${C.magenta}datom.maps-node — configuration${C.reset}\n`);
+  const hub = await ask('Hub URL', cfg.hub);
+  const label = await ask('Node label', cfg.label);
+  const copy = await ask('Datom copy dir (blank = none)', cfg.copy_dir || '');
+  const hb = await ask('Heartbeat ms', String(cfg.heartbeat_ms));
+  cfg = { ...cfg, hub, label, copy_dir: copy, heartbeat_ms: Number(hb) || 20000 };
+  saveConfig(cfg);
+  const st = nodeIdentity(cfg);
+  console.log(`\n${C.green}✓ saved${C.reset}  ${C.gray}${CONFIG_FILE}${C.reset}`);
+  console.log(`  node id  ${C.bold}${st.node_id}${C.reset}`);
+  console.log(`  hub      ${cfg.hub}`);
+  rl.close();
+  return cfg;
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// manage datoms (sync / offer / clear)
+
+async function cmdDatoms(cfg) {
+  const s = copyStats(cfg.copy_dir);
+  console.log(`\n${C.bold}manage datoms${C.reset}`);
+  if (!s) console.log(`${C.gray}  no local copy${C.reset}`);
+  else console.log(`  ${C.green}${s.datoms}${C.reset} datoms · ${s.segments} segments · ${(s.bytes / 1e6).toFixed(1)} MB · head ${String(s.head).slice(0, 20)}…`);
+
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const ask = q => new Promise(res => rl.question(q, a => res(a.trim())));
+  const opt = await ask(
+    `\n  [1] download from hub  [2] offer to hub (fallback)  [3] clear local copy  [enter] back\n> `);
+  if (opt === '1') {
+    const dir = await ask(`  destination dir [${cfg.copy_dir || path.join(HOME, 'datoms')}]: `);
+    const dest = dir || cfg.copy_dir || path.join(HOME, 'datoms');
+    rl.close();
+    await runSync(cfg, dest);
+    if (!cfg.copy_dir) { cfg.copy_dir = dest; saveConfig(cfg); }
+    return;
+  }
+  if (opt === '2') {
+    rl.close();
+    await offerToHub(cfg, s);
+    return;
+  }
+  if (opt === '3') {
+    if (s && cfg.copy_dir) {
+      const ok = await ask(`  delete ${cfg.copy_dir}? type yes: `);
+      if (ok === 'yes') { fs.rmSync(cfg.copy_dir, { recursive: true, force: true }); console.log('  cleared'); }
+      else console.log('  cancelled');
+    }
+    rl.close();
+    return;
+  }
+  rl.close();
+}
+
+function runSync(cfg, dest) {
+  return new Promise((resolve) => {
+    const sync = new URL('../datom-sync.mjs', import.meta.url).pathname;
+    // If a sibling datom-sync.mjs exists use it; otherwise instruct.
+    if (fs.existsSync(sync)) {
+      const p = spawn(process.execPath, [sync, '--out', dest,
+        '--source', cfg.hub + '/api',
+        '--source', 'https://68.183.229.229:8791'], { stdio: 'inherit' });
+      p.on('exit', () => resolve());
+    } else {
+      console.log(`  ${C.yellow}datom-sync.mjs not found next to this install — copy it from the datom-maps repo${C.reset}`);
+      resolve();
+    }
+  });
+}
+
+async function offerToHub(cfg, s) {
+  const st = nodeIdentity(cfg);
+  if (!s) { console.log('  nothing to offer'); return; }
+  try {
+    const n = await offerPlaces(cfg, st, s.head);
+    console.log(`  ${C.green}✓ offered ${n} places${C.reset}`);
+  } catch (e) { console.log(`  ${C.red}offer failed: ${e.message}${C.reset}`); }
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// interactive menu
+
+function banner() {
+  console.log(C.cyan + ART + C.reset);
+  console.log(`${C.gray}   outbound-only node client · no ports · ${os.hostname()}${C.reset}\n`);
+}
+
+async function menu(cfg) {
+  banner();
+  cmdStatus(cfg);
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  let closed = false;
+  rl.on('close', () => { closed = true; });
+  const ask = q => new Promise(res => {
+    if (closed) return res('0');
+    rl.question(q, a => res(a.trim()));
+  });
+  for (;;) {
+    console.log(`
+${C.bold} menu${C.reset}
+  ${C.cyan}1${C.reset}  start
+  ${C.cyan}2${C.reset}  stop
+  ${C.cyan}3${C.reset}  restart
+  ${C.cyan}4${C.reset}  configure
+  ${C.cyan}5${C.reset}  ping endpoint
+  ${C.cyan}6${C.reset}  manage datoms
+  ${C.cyan}7${C.reset}  status / logs
+  ${C.cyan}0${C.reset}  quit`);
+    const c = await ask('> ');
+    if (c === '0' || c === 'q') break;
+    try {
+      if (c === '1') await cmdStart(cfg);
+      else if (c === '2') cmdStop();
+      else if (c === '3') await cmdRestart(cfg);
+      else if (c === '4') cfg = await cmdConfigure(cfg);
+      else if (c === '5') await cmdPing(cfg);
+      else if (c === '6') await cmdDatoms(cfg);
+      else if (c === '7') { cmdStatus(cfg); cmdLogs(); }
+      else console.log(`${C.gray}?${C.reset}`);
+    } catch (e) { console.log(`${C.red}error: ${e.message}${C.reset}`); }
+  }
+  rl.close();
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// entry
+
+const argv = process.argv.slice(2);
+const cfg = loadConfig();
+// Invoked through the `datom-maps` symlink or with `configure`/`config`, or
+// with no args from the symlink -> the configuration UI.
+const invokedAs = path.basename(process.argv[1] || '');
+const isConfigUi = invokedAs === 'datom-maps' || invokedAs === 'datom-maps.mjs';
+
+if (argv.includes('--daemon')) {
+  const st = nodeIdentity(cfg);
+  daemonLoop(cfg, st);
+} else {
+  const cmd = argv[0];
+  if (isConfigUi && (!cmd || cmd === 'configure' || cmd === 'config')) { banner(); await cmdConfigure(cfg); }
+  else if (cmd === 'start') await cmdStart(cfg);
+  else if (cmd === 'stop') cmdStop();
+  else if (cmd === 'restart') await cmdRestart(cfg);
+  else if (cmd === 'configure' || cmd === 'config') await cmdConfigure(cfg);
+  else if (cmd === 'ping') await cmdPing(cfg);
+  else if (cmd === 'datoms') await cmdDatoms(cfg);
+  else if (cmd === 'status') cmdStatus(cfg);
+  else if (cmd === 'logs') cmdLogs();
+  else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
+    console.log(ART);
+    console.log(`\nusage: datom-maps-node [start|stop|restart|configure|ping|datoms|status|logs]`);
+  } else await menu(cfg);
+}
