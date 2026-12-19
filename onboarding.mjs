@@ -86,6 +86,30 @@ export async function askCopyDir(ask, cfg, defaultDir) {
   return expandHome(a || def);
 }
 
+// Parse a storage cap ("500", "500MB", "2GB") -> MB; 0 = unlimited; NaN = bad.
+export function parseStorageMb(s) {
+  if (s == null) return 0;
+  const m = String(s).trim().toLowerCase().match(/^([0-9]+(?:\.[0-9]+)?)\s*(tb|t|gb|g|mb|m|kb|k)?$/);
+  if (!m) return NaN;
+  const n = Number(m[1]);
+  const u = m[2] || 'mb';
+  const f = u.startsWith('t') ? 1024 * 1024 : u.startsWith('g') ? 1024 : u.startsWith('k') ? 1 / 1024 : 1;
+  return Math.round(n * f);
+}
+
+// Ask how much disk the node may use. Bigger caps earn a bigger share of the
+// active map data (the hub weights shard assignment by it).
+export async function askStorage(ask, cfg) {
+  const cur = Number(cfg.storage_mb) || 0;
+  const def = cur > 0 ? (cur >= 1024 ? (cur / 1024).toFixed(cur % 1024 ? 1 : 0) + 'GB' : cur + 'MB') : '0';
+  for (;;) {
+    const a = await ask(`\n${C.bold}Storage cap${C.reset} — how much disk this node may use for the replica (e.g. 2GB; 0 = unlimited)`, def);
+    const mb = parseStorageMb(a);
+    if (!Number.isNaN(mb) && mb >= 0) return mb;
+    console.log(`${C.yellow}  not a size — try 500MB, 2GB, 50GB or 0${C.reset}`);
+  }
+}
+
 // Progress-aware child run: spawns `datom-sync.mjs` and prints its output.
 function startsWithStdin(script, args, env = process.env) {
   return new Promise((resolve) => {
@@ -171,8 +195,12 @@ export async function onboard(api, { ask, yes, close }) {
     }
   }
 
+  // 3b. storage cap — influences how many shards the hub gives this node
+  const storageMb = await askStorage(ask, cfg);
+  console.log(`${C.gray}  storage cap: ${storageMb > 0 ? (storageMb >= 1024 ? (storageMb / 1024).toFixed(1) + ' GB' : storageMb + ' MB') : 'unlimited'} — a bigger cap earns a bigger share of the active map data${C.reset}`);
+
   // 4. save + register
-  api.save({ ...cfg, hub, label: name, copy_dir: copyDir });
+  api.save({ ...cfg, hub, label: name, copy_dir: copyDir, storage_mb: storageMb });
   console.log(`\n${C.gray}saved ${api.configFile}${C.reset}`);
 
   const online = await api.ping({ ...cfg, hub, label: name, copy_dir: copyDir });

@@ -11,9 +11,9 @@ authenticates it automatically and lists it at
  ██████╗  █████╗ ████████╗ ██████╗ ███╗   ███╗   ███╗   ███╗ █████╗ ██████╗ ███████╗
  ██╔══██╗██╔══██╗╚══██╔══╝██╔═══██╗████╗ ████║   ████╗ ████║██╔══██╗██╔══██╗██╔════╝
  ██║  ██║███████║   ██║   ██║   ██║██╔████╔██║   ██╔████╔██║███████║██████╔╝███████╗
- ██║  ██║██╔══██║   ██║   ██║   ██║██║╚██╔╝██║   ██║╚██╔╝██║██╔══██║██╔═══╝ ╚════██║
- ██████╔╝██║  ██║   ██║   ╚██████╔╝██║ ╚═╝ ██║   ██║ ╚═╝ ██║██║  ██║██║     ███████║
- ╚═════╝ ╚═╝  ╚═╝   ╚═╝    ╚═════╝ ╚═╝     ╚═╝   ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝     ╚══════╝
+ ██║  ██║██╔══██║   ██║   ██║   ██║██║╚██╔╝██║   ██║╚██╔╝██║██╔══██║██╔══██╗╚════██║
+ ██████╔╝██║  ██║   ██║   ╚██████╔╝██║ ╚═╝ ██║   ██║ ╚═╝ ██║██║  ██║██║  ██║███████║
+ ╚═════╝ ╚═╝  ╚═╝   ╚═╝    ╚═════╝ ╚═╝     ╚═╝   ╚═╝     ╚═╝╚═╝  ╚═╝╚═╝  ╚═╝╚══════╝
                          ███╗   ██╗ ██████╗ ██████╗ ███████╗
                          ████╗  ██║██╔═══██╗██╔══██╗██╔════╝
                          ██╔██╗ ██║██║   ██║██║  ██║█████╗
@@ -22,44 +22,13 @@ authenticates it automatically and lists it at
                          ╚═╝  ╚═══╝ ╚═════╝ ╚═════╝ ╚══════╝
 ```
 
-## Install
-
-**apt** (Debian/Ubuntu):
-
-```bash
-curl -fsSL https://map.datom.world/apt/install.sh | sudo sh
-sudo apt install datom-maps-node
-```
-
-or by hand:
-
-```bash
-curl -fsSL https://map.datom.world/apt/datom-maps.gpg | sudo gpg --dearmor -o /usr/share/keyrings/datom-maps.gpg
-echo "deb [signed-by=/usr/share/keyrings/datom-maps.gpg] https://map.datom.world/apt stable main" | sudo tee /etc/apt/sources.list.d/datom-maps.list
-sudo apt update && sudo apt install datom-maps-node
-```
-
-**brew** (macOS / Linuxbrew):
-
-```bash
-brew tap cannotkenpute/tap
-brew install datom-maps-node
-# or one line:
-brew install cannotkenpute/tap/datom-maps-node
-```
-
-**from source**:
+## Quick start
 
 ```bash
 git clone https://github.com/cannotkenpute/datom-maps-node.git
 cd datom-maps-node
 ./install.sh               # symlinks into ~/.local/bin (datom-maps-node, datom-maps)
-```
-
-Then run it — a fresh install starts the onboarding wizard:
-
-```bash
-datom-maps-node
+datom-maps-node            # first run starts the onboarding wizard
 ```
 
 Requires **Node.js 18+** (built-in `fetch`); the DHT bridge needs **Node 22+**
@@ -124,24 +93,14 @@ datom-maps-node status        node, copy and dht status
 datom-maps-node logs          last log lines
 datom-maps-node datoms        download / offer / clear the local map copy
 datom-maps-node dht           dao.jing.dht status (dht get <address>)
-datom-maps-node peers         DHT peers: ip:port, node id, label, state
 datom-maps-node name [label]  rename this node
-datom-maps-node configure     hub URL, heartbeat, dht peers (flags ok)
+datom-maps-node configure     hub URL, heartbeat, dht peers, storage cap (--storage 2GB; flags ok)
 datom-maps-node bundle        sync the node bundle from the hub
-datom-maps-node update        self-update from the hub (shows the new version's notes)
-datom-maps-node changelog [v] what changed — all versions, or one version's notes
+datom-maps-node update        self-update from the hub
 datom-maps-node version       print the version
 ```
 
 With no command: the interactive menu — or onboarding on a fresh install.
-
-## Changelog
-
-`datom-maps-node changelog` prints `CHANGELOG.md` (shipped with the node, or
-fetched from `https://map.datom.world/api/version/changelog`).
-`datom-maps-node changelog 0.7.2` shows one version's notes; `latest` /
-`current` work too. `update` prints the new version's notes when an update is
-available, and the menu has `g changelog`.
 
 ## How registration is automatic
 
@@ -209,6 +168,25 @@ copy_dir/
 The heartbeat reports `active_shards`, `active_N`, `active_datoms`,
 `active_bytes`, `inactive_bytes`; `/nodes` shows **Active datoms** and
 **Inactive (compressed)** per node.
+
+## Storage cap (contribution)
+
+You choose how much disk the node may take for its replica: `storage_mb`
+in `config.json`, `datom-maps-node configure --storage 2GB`, the menu's
+`S`, or the onboarding wizard (`0` / blank = unlimited).
+
+```
+datom-maps-node configure --storage 2GB      # or 500MB, 0 = unlimited
+datom-maps-node status                       # storage  2.0 GB cap · replica 164.1 MB on disk
+```
+
+The cap is reported to the hub in hello/heartbeat (`storage_mb`) and **weights
+the shard scheduler**: the ring repeats a node's id once per GB of declared cap
+(min 1, max 8), so a 4 GB node holds about four times the active shards of an
+unlimited/1 GB node (equal weights = the plain round-robin). That is the
+contribution: a bigger declared cap earns a bigger share of the active map
+data. `/nodes` shows a **Storage** column (cap · weight · used) and the menu
+header shows the cap vs the replica's disk use.
 
 ## dao.jing.dht (content-addressed segment distribution)
 

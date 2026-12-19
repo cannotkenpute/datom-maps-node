@@ -4,6 +4,17 @@ All notable changes to `datom-maps-node` are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## [0.7.6] — 2026-12-19
+
+### Added
+- **Storage cap** (`storage_mb`, `--storage 2GB`, menu **S**, asked in
+  onboarding): how much disk the node may use for its replica (0 = unlimited).
+  Reported to the hub in hello/heartbeat; the hub weights shard assignment by
+  it — a node offering more storage holds a bigger share of the active
+  shards (weight 1…8, one slot per GB of declared cap). `status` and the menu
+  header show the cap and the replica's disk use, with a warning when over.
+  The hub `/nodes` page has a Storage column (cap · weight · used).
+
 ## [0.7.5] — 2026-12-19
 
 ### Added

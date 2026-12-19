@@ -38,7 +38,7 @@ const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.7.5';
+const VERSION = '0.7.6';
 // Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
 // file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
 // datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
@@ -80,6 +80,9 @@ function defaultConfig() {
     heartbeat_ms: 20000,
     offer_chunk: 3000,
     shards: 16,
+    // storage cap for this node's replica (MB; 0 = unlimited). Reported to the
+    // hub: a bigger declared cap earns a bigger share of the active shards.
+    storage_mb: 0,
     // dao.jing.dht: content-addressed segment distribution. The node opens a
     // DHT store, materializes + announces its segment addresses, and steps
     // the DHT interpreter (see dht.mjs).
@@ -333,6 +336,8 @@ function daemonLoop(cfg, st) {
       activeInfo = r.body;
       // make the local disk match the hub's active plan (inflate / compress)
       replica.reconcile(cfg.copy_dir, activeInfo.shards, { log: (...a) => log(...a) });
+      const si = storageInfo(cfg);
+      if (si.over) log(`storage over cap: ${(si.used_bytes / 1e6).toFixed(1)} MB used > ${si.cap_mb} MB cap — lower the copy or raise storage_mb`);
       if (dhtUp()) dhtAnnounceActive();
     } catch (e) { log('active-sync error', e.message); }
   };
@@ -349,8 +354,8 @@ function daemonLoop(cfg, st) {
         dht_addr: ownDhtAddr(cfg),
       } : {};
       const body = first
-        ? { node_id: st.node_id, label: st.label, version: VERSION, capabilities: ['d5', 'outbound-only', 'datoms', 'replica', ...(dhtUp() ? ['dht'] : [])], country: await ownCountry(cfg), ...dhtFields }
-        : { node_id: st.node_id, head, datoms,
+        ? { node_id: st.node_id, label: st.label, version: VERSION, storage_mb: Number(cfg.storage_mb) || 0, capabilities: ['d5', 'outbound-only', 'datoms', 'replica', ...(dhtUp() ? ['dht'] : [])], country: await ownCountry(cfg), ...dhtFields }
+        : { node_id: st.node_id, head, datoms, storage_mb: Number(cfg.storage_mb) || 0,
             active_N: (activeInfo && activeInfo.N) || (rs && rs.N) || (cfg.shards || 16),
             active_shards: activeInfo ? activeInfo.shards : (rs && rs.active_shards) || [],
             active_datoms: rs ? rs.active_datoms : null,
@@ -588,12 +593,53 @@ function cmdStatus(cfg) {
   const rs = cfg.copy_dir ? replicaStats(cfg.copy_dir) : null;
   if (rs) console.log(`${C.bold}active${C.reset}    ${C.cyan}${rs.active_datoms}${C.reset} datoms (${rs.active_shards.length}/${rs.N} shards, ${(rs.active_bytes / 1e6).toFixed(1)} MB)  ${C.gray}inactive ${(rs.inactive_bytes / 1e6).toFixed(1)} MB compressed${C.reset}`);
   else console.log(`${C.bold}datoms${C.reset}    ${C.gray}none locally${C.reset}`);
+  console.log(`${C.bold}storage${C.reset}   ${storageLine(cfg)}`);
   const dhtLine = dhtStatusLine(cfg);
   if (dhtLine) console.log(`${C.bold}dht${C.reset}       ${dhtLine}`);
 }
 
 // The node's dao.jing.dht identity/store as seen by a CLI process (read from
 // the store file's sidecar if the daemon is running, else "not running").
+// Parse a storage cap: "500" / "500MB" / "2GB" / "1.5TB" -> MB (0 = unlimited).
+function parseStorageMb(s) {
+  if (s == null) return 0;
+  const m = String(s).trim().toLowerCase().match(/^([0-9]+(?:\.[0-9]+)?)\s*(tb|t|gb|g|mb|m|kb|k)?$/);
+  if (!m) return NaN;
+  const n = Number(m[1]);
+  const u = m[2] || 'mb';
+  const f = u.startsWith('t') ? 1024 * 1024 : u.startsWith('g') ? 1024 : u.startsWith('k') ? 1 / 1024 : 1;
+  return Math.round(n * f);
+}
+
+function fmtMb(mb) {
+  if (mb >= 1024 * 1024) return (mb / (1024 * 1024)).toFixed(1) + ' TB';
+  if (mb >= 1024) return (mb / 1024).toFixed(1) + ' GB';
+  return Math.round(mb) + ' MB';
+}
+
+// Disk used by the replica (segments + active + inactive compressed), in bytes.
+function replicaDiskBytes(dir) {
+  let b = 0;
+  for (const sub of ['segments', 'active', 'inactive']) {
+    const d = path.join(dir, sub);
+    try { for (const f of fs.readdirSync(d)) { try { b += fs.statSync(path.join(d, f)).size; } catch {} } } catch {}
+  }
+  return b;
+}
+
+// A node's storage cap and what its replica uses right now.
+function storageInfo(cfg) {
+  const capMb = Number(cfg.storage_mb) || 0;
+  const used = cfg.copy_dir && fs.existsSync(cfg.copy_dir) ? replicaDiskBytes(cfg.copy_dir) : 0;
+  return { cap_mb: capMb, used_bytes: used, over: capMb > 0 && used > capMb * 1024 * 1024 };
+}
+
+function storageLine(cfg) {
+  const s = storageInfo(cfg);
+  const cap = s.cap_mb > 0 ? `${fmtMb(s.cap_mb)} cap${s.over ? ' ⚠ over' : ''}` : 'unlimited';
+  return `${C.cyan}${cap}${C.reset} ${C.gray}· replica ${(s.used_bytes / 1e6).toFixed(1)} MB on disk${C.reset}`;
+}
+
 // The node's own advertised DHT address (host:port): the address a peer
 // should dial to reach this node's DHT. Prefers the bind host when it is a
 // specific address; otherwise a tailscale (100.64/10) IPv4, else the first
@@ -819,6 +865,15 @@ async function cmdConfigure(cfg) {
   // directly (no prompts) — handy for scripts and for a fresh clone.
   const fHub = flag('hub'), fLabel = flag('label'), fCopy = flag('copy'), fHb = flag('heartbeat');
   const fDhtPeers = flag('dht-peers'), fDhtPort = flag('dht-port'), fDhtStore = flag('dht-store'), fDhtPublish = flag('dht-publish'), fDhtMaxMb = flag('dht-max-message-bytes');
+  const fStorage = flag('storage');
+  if (fStorage !== undefined) {
+    const mb = parseStorageMb(fStorage);
+    if (Number.isNaN(mb) || mb < 0) { console.log(`${C.red}bad --storage value: ${fStorage}${C.reset} (use e.g. 500, 500MB, 2GB)`); return cfg; }
+    cfg = { ...cfg, storage_mb: mb };
+    saveConfig(cfg);
+    console.log(`${C.green}✓ saved${C.reset}  storage cap ${C.cyan}${mb > 0 ? fmtMb(mb) : 'unlimited'}${C.reset}`);
+    return cfg;
+  }
   if (fHub !== undefined || fLabel !== undefined || fCopy !== undefined || fHb !== undefined ||
       fDhtPeers !== undefined || fDhtPort !== undefined || fDhtStore !== undefined || fDhtPublish !== undefined || fDhtMaxMb !== undefined) {
     cfg = { ...cfg,
@@ -855,10 +910,12 @@ async function cmdConfigure(cfg) {
   const label = await ask('Node label', cfg.label);
   const copy = await ask('Datom copy dir (blank = none)', cfg.copy_dir || '');
   const hb = await ask('Heartbeat ms', String(cfg.heartbeat_ms));
+  const stStr = await ask('Storage cap for the replica (e.g. 2GB; 0/blank = unlimited)', Number(cfg.storage_mb) > 0 ? fmtMb(Number(cfg.storage_mb)) : '0');
   const dhtPeers = await ask('DHT bootstrap peers host:port,host:port (blank = solo)', cfg.dht_peers || '');
   const dhtPort = await ask('DHT UDP port', String(cfg.dht_bind_port));
   const dhtPublish = await ask('DHT publish? (true/false)', String(cfg.dht_publish !== false));
   cfg = { ...cfg, hub, label, copy_dir: expandHome(copy), heartbeat_ms: Number(hb) || 20000,
+          storage_mb: Number.isNaN(parseStorageMb(stStr)) ? (Number(cfg.storage_mb) || 0) : parseStorageMb(stStr),
           dht_peers: dhtPeers, dht_bind_port: Number(dhtPort) || 8794, dht_publish: !(dhtPublish === 'false' || dhtPublish === '0') };
   saveConfig(cfg);
   const st = nodeIdentity(cfg);
@@ -1016,6 +1073,22 @@ function menuHeader(cfg) {
   console.log(`  ${C.bold}${C.cyan}${name}${C.reset} ${C.gray}·${C.reset} ${st.node_id} ${C.gray}·${C.reset} ${pid ? `${C.green}running${C.reset}` : `${C.gray}stopped${C.reset}`}`);
   const copy = s ? `${C.green}${s.datoms}${C.reset} datoms ${C.gray}(${s.segments} segments, ${(s.bytes / 1e6).toFixed(1)} MB)${C.reset}` : `${C.gray}no copy yet${C.reset}`;
   console.log(`  ${C.gray}copy${C.reset} ${copy}${s ? ` ${C.gray}${s.head ? '· head ' + String(s.head).slice(0, 12) + '…' : ''}${C.reset}` : ''}`);
+  console.log(`  ${C.gray}storage${C.reset} ${storageLine(cfg)}`);
+}
+
+// `S` in the menu: set the storage cap (affects the node's shard share).
+async function askStorageCap(cfg, ask) {
+  const cur = Number(cfg.storage_mb) || 0;
+  const def = cur > 0 ? (cur >= 1024 ? (cur / 1024).toFixed(cur % 1024 ? 1 : 0) + 'GB' : cur + 'MB') : '0';
+  console.log(`\n  ${C.bold}storage cap${C.reset} ${C.gray}— how much disk this node may use for the replica.${C.reset}`);
+  console.log(`  ${C.gray}A bigger cap earns a bigger share of the active map data (the hub weights shard assignment by it).${C.reset}`);
+  const a = await ask(`  cap (e.g. 2GB, 500MB, 0 = unlimited) [${def}]: `);
+  const mb = parseStorageMb(a || def);
+  if (Number.isNaN(mb)) { console.log(`  ${C.yellow}not a size — try 500MB, 2GB or 0${C.reset}`); return cfg; }
+  cfg = { ...cfg, storage_mb: mb };
+  saveConfig(cfg);
+  console.log(`  ${C.green}✓ storage cap ${mb > 0 ? fmtMb(mb) : 'unlimited'}${C.reset} ${C.gray}(restart the node to report it to the hub)${C.reset}`);
+  return cfg;
 }
 
 async function menu(cfg) {
@@ -1045,6 +1118,7 @@ ${C.bold} node${C.reset}
   ${C.cyan}n${C.reset}  name   ${C.gray}· rename this node${C.reset}
   ${C.cyan}w${C.reset}  setup  ${C.gray}· re-run onboarding${C.reset}
   ${C.cyan}c${C.reset}  config ${C.gray}· hub, key settings${C.reset}
+  ${C.cyan}S${C.reset}  storage ${C.gray}· how much disk the node may use (affects contribution)${C.reset}
   ${C.cyan}p${C.reset}  ping
   ${C.cyan}P${C.reset}  peers  ${C.gray}· DHT peers: ip:port, node id, state${C.reset}
   ${C.cyan}u${C.reset}  update ${C.gray}· check the hub for a new version${C.reset}
@@ -1065,6 +1139,7 @@ ${C.bold} node${C.reset}
       else if (c === 'c' || c === '4') cfg = await cmdConfigure(cfg);
       else if (c === 'p' || c === '5') await cmdPing(cfg);
       else if (c === 'P') { await cmdPeers(cfg); await ask('\n[enter] '); }
+      else if (c === 'S') { cfg = await askStorageCap(cfg, ask); await ask('\n[enter] '); }
       else if (c === 'u' || c === '8') await cmdUpdate(cfg);
       else if (c === 'g') { await cmdChangelog(cfg, []); await ask('\n[enter] '); }
       else if (c === 'i' || c === '7') { cmdStatus(cfg); console.log(); cmdLogs(); await ask('\n[enter] '); }
@@ -1123,7 +1198,7 @@ if (argv.includes('--daemon')) {
   datoms         download / offer / clear the local map copy
   dht            dao.jing.dht status (dht get <address>)
   name [label]   rename this node
-  configure      hub URL, heartbeat, dht peers (non-interactive flags ok)
+  configure      hub URL, heartbeat, dht peers, storage cap (--storage 2GB; flags ok)
   ping           hub + node + dht reachability
   peers          DHT peers: ip:port, node id, label, state
   bundle         sync the node bundle from the hub
