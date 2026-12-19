@@ -27,36 +27,80 @@ authenticates it automatically and lists it at
 ```bash
 git clone https://github.com/cannotkenpute/datom-maps-node.git
 cd datom-maps-node
-./datom-maps-node          # interactive menu
+./install.sh               # symlinks into ~/.local/bin (datom-maps-node, datom-maps)
+datom-maps-node            # first run starts the onboarding wizard
 ```
 
-Requires **Node.js 18+** (built-in `fetch`). Nothing else.
+Requires **Node.js 18+** (built-in `fetch`); the DHT bridge needs **Node 22+**
+(the node picks a suitable runtime on its own). Nothing else.
 
 The node is **outbound-only**: it never listens on a port. It dials the hub
 (`https://map.datom.world`) and keeps a presence heartbeat.
 
+## Onboarding (first run)
+
+A fresh node — no `~/.datom/config.json` yet — walks through three steps when
+you start it with no command (`datom-maps-node`, or choose `w setup` in the menu):
+
+1. **Hub** — defaults to `https://map.datom.world`; press enter.
+2. **Name this node** — whatever you want it called; this is the `label` the
+   hub shows on <https://map.datom.world/nodes>. (Default: your hostname.)
+   The node id `n1_…` is derived from the key and does not change.
+3. **Datom copy** — the directory where the map data lives. If it is empty, it
+   offers to **download a copy** right there (`datom-sync.mjs`: verified,
+   resumable d5 segments, 546 segments / ~127 MB), or you can skip and fetch
+   it later.
+
+It then saves `config.json`, pings the hub, and offers to **start the node**
+(the daemon registers via `/api/nodes/hello` and appears on `/nodes`).
+
+Re-run it any time with `datom-maps-node onboard` (or menu `w`). Rename later
+with `datom-maps-node name <label>`.
+
 ## Menu
 
 ```
- 1  start             start the node (daemon) + auto-register with the hub
- 2  stop              stop the daemon
- 3  restart           stop + start
- 4  configure         set hub URL, label, datom copy dir, heartbeat
- 5  ping endpoint     check hub /health, this node's online status, datoms head
- 6  manage datoms     download a copy, offer it as fallback, or clear it
- 7  status / logs     process + copy stats, recent log lines
- 0  quit
+ node  box1 · n1_6IQIXSR4VK · running
+ copy  53462 datoms (546 segments, 127.0 MB) · head blake3-5871…
+
+ run
+  s  start               x  stop               r  restart
+ data
+  d  datoms · download / offer / clear the map copy
+  h  dht    · dao.jing.dht status
+  b  bundle · sync the node bundle from the hub
+ node
+  n  name   · rename this node
+  w  setup  · re-run onboarding
+  c  config · hub, key settings
+  p  ping
+  u  update · check the hub for a new version
+  i  info   · status + last log lines
+  q  quit
 ```
 
-The **`datom-maps`** symlink (also in this repo) opens the **configuration UI**
-directly — the same as option 4.
+The header always shows the node name, id and running state, plus the copy
+summary. The **`datom-maps`** symlink opens the **configuration UI** directly.
 
 ## CLI
 
 ```
-./datom-maps-node start | stop | restart | configure | ping | datoms | status | logs
-./datom-maps                 # → configuration UI (symlink)
+datom-maps-node onboard       first-run wizard: name, copy, register
+datom-maps-node start         start the daemon
+datom-maps-node stop          stop it
+datom-maps-node restart       stop + start
+datom-maps-node status        node, copy and dht status
+datom-maps-node logs          last log lines
+datom-maps-node datoms        download / offer / clear the local map copy
+datom-maps-node dht           dao.jing.dht status (dht get <address>)
+datom-maps-node name [label]  rename this node
+datom-maps-node configure     hub URL, heartbeat, dht peers (flags ok)
+datom-maps-node bundle        sync the node bundle from the hub
+datom-maps-node update        self-update from the hub
+datom-maps-node version       print the version
 ```
+
+With no command: the interactive menu — or onboarding on a fresh install.
 
 ## How registration is automatic
 
@@ -185,11 +229,11 @@ pulled (`bundle` command, or automatically on the daemon's next start).
 
 ```bash
 ./datom-maps-node.mjs update      # check + self-replace (sha256 verified), sync the bundle, restart
-./datom-maps-node.mjs bundle      # pull the bundle files only (dht.mjs, replica.mjs, vendor/…)
+./datom-maps-node.mjs bundle      # pull the bundle files only (dht.mjs, onboarding.mjs, replica.mjs, vendor/…)
 ./datom-maps-node.mjs version     # print local version
 ```
 
-The interactive menu also has **8 · check for updates**. The background daemon
+The interactive menu also has **u · update**. The background daemon
 checks hourly and re-execs itself after updating, so a running node stays
 current without `git pull`.
 

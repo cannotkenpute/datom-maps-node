@@ -27,14 +27,22 @@ import * as replica from './replica.mjs';
 let dht = null;
 try { dht = await import('./dht.mjs'); } catch { /* bundle not present yet */ }
 
+// The first-run wizard. Like dht.mjs it is optional: an old install that only
+// has the main script still runs (onboarding simply falls back to configure).
+let onboarding = null;
+try { onboarding = await import('./onboarding.mjs'); } catch { /* bundle not present yet */ }
+
 const HOME = process.env.DATOM_NODE_HOME || path.join(os.homedir(), '.datom');
 const CONFIG_FILE = path.join(HOME, 'config.json');
 const STATE_FILE = path.join(HOME, 'node.json');
 const KEY_FILE = path.join(HOME, 'node.key');
 const PID_FILE = path.join(HOME, 'node.pid');
 const LOG_FILE = path.join(HOME, 'node.log');
-const VERSION = '0.6.2';
-const SELF = path.resolve(process.argv[1]);
+const VERSION = '0.7.0';
+// Resolve the symlink: `install.sh` points ~/.local/bin/datom-maps-node at this
+// file, and everything beside the script (dht.mjs, onboarding.mjs, replica.mjs,
+// datom-sync.mjs, vendor/) lives in the real directory, not in ~/.local/bin.
+const SELF = (() => { try { return fs.realpathSync(process.argv[1]); } catch { return path.resolve(process.argv[1]); } })();
 
 const B32 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
 const ART = `
@@ -68,6 +76,7 @@ function defaultConfig() {
     hub: 'https://map.datom.world',
     label: os.hostname(),
     copy_dir: '',
+    onboarded: false,
     heartbeat_ms: 20000,
     offer_chunk: 3000,
     shards: 16,
@@ -88,6 +97,9 @@ function loadConfig() {
   ensureHome();
   let c = {};
   try { c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8')); } catch {}
+  // A config that predates onboarding is already a configured node: treat it
+  // as onboarded (the wizard is opt-in via `onboard` for those).
+  if (fs.existsSync(CONFIG_FILE) && c.onboarded === undefined) c.onboarded = true;
   const m = { ...defaultConfig(), ...c };
   m.copy_dir = expandHome(m.copy_dir || '');
   if (!m.dht_store) m.dht_store = path.join(HOME, 'dht', 'store.jing');
@@ -722,43 +734,62 @@ async function cmdDatoms(cfg) {
   if (!s) console.log(`${C.gray}  no local copy${C.reset}`);
   else console.log(`  ${C.green}${s.datoms}${C.reset} datoms · ${s.segments} segments · ${(s.bytes / 1e6).toFixed(1)} MB · head ${String(s.head).slice(0, 20)}…`);
 
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const ask = q => new Promise(res => rl.question(q, a => res(a.trim())));
-  const opt = await ask(
-    `\n  [1] download from hub  [2] offer to hub (fallback)  [3] clear local copy  [enter] back\n> `);
-  if (opt === '1') {
-    const dir = await ask(`  destination dir [${cfg.copy_dir || path.join(HOME, 'datoms')}]: `);
-    const dest = dir || cfg.copy_dir || path.join(HOME, 'datoms');
-    rl.close();
-    await runSync(cfg, dest);
-    if (!cfg.copy_dir) { cfg.copy_dir = dest; saveConfig(cfg); }
-    return;
-  }
-  if (opt === '2') {
-    rl.close();
-    await offerToHub(cfg, s);
-    return;
-  }
-  if (opt === '3') {
-    if (s && cfg.copy_dir) {
-      const ok = await ask(`  delete ${cfg.copy_dir}? type yes: `);
-      if (ok === 'yes') { fs.rmSync(cfg.copy_dir, { recursive: true, force: true }); console.log('  cleared'); }
-      else console.log('  cancelled');
+  const { ask, close } = prompter();
+  try {
+    const opt = await ask(
+      `\n  ${C.cyan}1${C.reset} download from hub   ${C.cyan}2${C.reset} offer to hub (fallback)   ${C.cyan}3${C.reset} clear local copy   ${C.cyan}4${C.reset} back\n> `);
+    if (opt === '1') {
+      const dir = await ask(`  destination dir`, cfg.copy_dir || path.join(HOME, 'datoms'));
+      const dest = expandHome(dir || cfg.copy_dir || path.join(HOME, 'datoms'));
+      close();
+      await runSync(cfg, dest);
+      if (!cfg.copy_dir) { cfg.copy_dir = dest; saveConfig(cfg); }
+      return;
     }
-    rl.close();
-    return;
-  }
-  rl.close();
+    if (opt === '2') { close(); await offerToHub(cfg, s); return; }
+    if (opt === '3') {
+      if (s && cfg.copy_dir) {
+        const ok = await ask(`  delete ${cfg.copy_dir}? type yes`, '');
+        if (ok === 'yes') { fs.rmSync(cfg.copy_dir, { recursive: true, force: true }); console.log('  cleared'); }
+        else console.log('  cancelled');
+      }
+      close();
+      return;
+    }
+  } finally { close(); }
+}
+
+// Shared line prompter (works on a TTY and on piped stdin; closed stdin ends
+// the prompt instead of hanging).
+let _prompter = null;
+function prompter() {
+  if (_prompter) return _prompter;
+  if (onboarding) { _prompter = onboarding.makePrompter(process.stdin, process.stdout); return _prompter; }
+  // Fallback for a node whose bundle is incomplete (no onboarding.mjs):
+  // minimal queue-based prompter with the same shape.
+  const lines = [];
+  let waiter = null, ended = false;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  rl.on('line', (l) => { if (waiter) { const w = waiter; waiter = null; w(l); } else lines.push(l); });
+  rl.on('close', () => { ended = true; if (waiter) { const w = waiter; waiter = null; w(''); } });
+  const ask = (q, def = '') => new Promise((res) => {
+    process.stdout.write(`${q}${def ? ` [${def}]` : ''}: `);
+    if (lines.length) return res((lines.shift() || '').trim() || def);
+    if (ended) return res(def);
+    waiter = (l) => res((l || '').trim() || def);
+  });
+  _prompter = { ask, yes: async (q, d = true) => { const a = (await ask(q, d ? 'y' : 'n')).toLowerCase(); return a === 'y' || a === 'yes'; }, close: () => rl.close() };
+  return _prompter;
 }
 
 function runSync(cfg, dest) {
   return new Promise((resolve) => {
-    const sync = new URL('../datom-sync.mjs', import.meta.url).pathname;
+    const sync = path.join(path.dirname(SELF), 'datom-sync.mjs');
     // If a sibling datom-sync.mjs exists use it; otherwise instruct.
     if (fs.existsSync(sync)) {
-      const p = spawn(process.execPath, [sync, '--out', dest,
-        '--source', cfg.hub + '/api',
-        '--source', 'https://68.183.229.229:8791'], { stdio: 'inherit' });
+      const args = ['--out', dest, '--source', cfg.hub.replace(/\/+$/, '') + '/api'];
+      if (process.env.DATOM_SYNC_LIMIT) args.push('--limit', process.env.DATOM_SYNC_LIMIT);
+      const p = spawn(process.execPath, [sync, ...args], { stdio: 'inherit' });
       p.on('exit', () => resolve());
     } else {
       console.log(`  ${C.yellow}datom-sync.mjs not found next to this install — copy it from the datom-maps repo${C.reset}`);
@@ -776,6 +807,55 @@ async function offerToHub(cfg, s) {
   } catch (e) { console.log(`  ${C.red}offer failed: ${e.message}${C.reset}`); }
 }
 
+// Rename this node: the label shown on the hub's /nodes page.
+async function cmdRename(cfg) {
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const ask = q => new Promise(res => rl.question(q, a => res(a.trim())));
+  const cur = cfg.label || os.hostname();
+  const a = await ask(`node name [${cur}]: `);
+  rl.close();
+  const name = (onboarding ? onboarding.cleanName(a) : a.trim()) || cur;
+  cfg = { ...cfg, label: name };
+  saveConfig(cfg);
+  nodeIdentity(cfg);
+  console.log(`${C.green}✓${C.reset} node is now ${C.bold}${name}${C.reset} ${C.gray}(${nodeIdentity(cfg).node_id})${C.reset}`);
+  console.log(`${C.gray}  the hub shows the new name on the next hello (start/restart)${C.reset}`);
+  return cfg;
+}
+
+// ────────────────────────────────────────────────────────────────────────
+// onboarding (first run) — see onboarding.mjs
+
+function onboardingApi(cfg) {
+  return {
+    cfg,
+    configFile: CONFIG_FILE,
+    selfDir: path.dirname(SELF),
+    defaults: { hub: defaultConfig().hub, copyDir: path.join(HOME, 'datoms'), label: os.hostname() },
+    save: (next) => { saveConfig(next); return next; },
+    identity: (c) => nodeIdentity(c),
+    ping: async (c) => { try { const r = await hub(c, '/health'); return r.ok; } catch { return false; } },
+    start: async (c) => { await cmdStart(c); },
+  };
+}
+
+async function runOnboarding(cfg) {
+  if (!onboarding) {
+    // Old install without onboarding.mjs: fall back to the plain config UI.
+    console.log(`${C.yellow}onboarding module not present (onboarding.mjs) — run \`datom-maps-node bundle\` to pull it${C.reset}`);
+    return await cmdConfigure(cfg);
+  }
+  const { ask, yes, close } = onboarding.makePrompter(process.stdin, process.stdout);
+  try {
+    const out = await onboarding.onboard(onboardingApi(cfg), { ask, yes, close });
+    cfg = { ...cfg, ...out, onboarded: true };
+    saveConfig(cfg);
+    // refresh node.json so the label lands in state too
+    nodeIdentity(cfg);
+    return cfg;
+  } finally { close(); }
+}
+
 // ────────────────────────────────────────────────────────────────────────
 // interactive menu
 
@@ -784,9 +864,18 @@ function banner() {
   console.log(`${C.gray}   outbound-only node client · no ports · ${os.hostname()}${C.reset}\n`);
 }
 
+function menuHeader(cfg) {
+  const st = nodeIdentity(cfg);
+  const pid = pidAlive();
+  const s = copyStats(cfg.copy_dir);
+  const name = st.label || os.hostname();
+  console.log(`  ${C.bold}${C.cyan}${name}${C.reset} ${C.gray}·${C.reset} ${st.node_id} ${C.gray}·${C.reset} ${pid ? `${C.green}running${C.reset}` : `${C.gray}stopped${C.reset}`}`);
+  const copy = s ? `${C.green}${s.datoms}${C.reset} datoms ${C.gray}(${s.segments} segments, ${(s.bytes / 1e6).toFixed(1)} MB)${C.reset}` : `${C.gray}no copy yet${C.reset}`;
+  console.log(`  ${C.gray}copy${C.reset} ${copy}${s ? ` ${C.gray}${s.head ? '· head ' + String(s.head).slice(0, 12) + '…' : ''}${C.reset}` : ''}`);
+}
+
 async function menu(cfg) {
   banner();
-  cmdStatus(cfg);
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
   let closed = false;
   rl.on('close', () => { closed = true; });
@@ -795,30 +884,42 @@ async function menu(cfg) {
     rl.question(q, a => res(a.trim()));
   });
   for (;;) {
-    console.log(`
-${C.bold} menu${C.reset}
-  ${C.cyan}1${C.reset}  start
-  ${C.cyan}2${C.reset}  stop
-  ${C.cyan}3${C.reset}  restart
-  ${C.cyan}4${C.reset}  configure
-  ${C.cyan}5${C.reset}  ping endpoint
-  ${C.cyan}6${C.reset}  manage datoms
-  ${C.cyan}7${C.reset}  status / logs
-  ${C.cyan}8${C.reset}  check for updates
-  ${C.cyan}9${C.reset}  dht (dao.jing.dht status)
-  ${C.cyan}0${C.reset}  quit`);
+    console.clear?.();
+    banner();
+    menuHeader(cfg);
+    console.log(`\n${C.bold} run${C.reset}
+  ${C.cyan}s${C.reset}  start ${C.gray}· start the daemon${C.reset}
+  ${C.cyan}x${C.reset}  stop  ${C.gray}· stop the daemon${C.reset}
+  ${C.cyan}r${C.reset}  restart
+
+${C.bold} data${C.reset}
+  ${C.cyan}d${C.reset}  datoms ${C.gray}· download / offer / clear the map copy${C.reset}
+  ${C.cyan}h${C.reset}  dht    ${C.gray}· dao.jing.dht status${C.reset}
+  ${C.cyan}b${C.reset}  bundle ${C.gray}· sync the node bundle from the hub${C.reset}
+
+${C.bold} node${C.reset}
+  ${C.cyan}n${C.reset}  name   ${C.gray}· rename this node${C.reset}
+  ${C.cyan}w${C.reset}  setup  ${C.gray}· re-run onboarding${C.reset}
+  ${C.cyan}c${C.reset}  config ${C.gray}· hub, key settings${C.reset}
+  ${C.cyan}p${C.reset}  ping
+  ${C.cyan}u${C.reset}  update ${C.gray}· check the hub for a new version${C.reset}
+  ${C.cyan}i${C.reset}  info   ${C.gray}· status + last log lines${C.reset}
+  ${C.cyan}q${C.reset}  quit`);
     const c = await ask('> ');
-    if (c === '0' || c === 'q') break;
+    if (c === 'q' || c === '0' || c === '') break;
     try {
-      if (c === '1') await cmdStart(cfg);
-      else if (c === '2') cmdStop();
-      else if (c === '3') await cmdRestart(cfg);
-      else if (c === '4') cfg = await cmdConfigure(cfg);
-      else if (c === '5') await cmdPing(cfg);
-      else if (c === '6') await cmdDatoms(cfg);
-      else if (c === '7') { cmdStatus(cfg); cmdLogs(); }
-      else if (c === '8') await cmdUpdate(cfg);
-      else if (c === '9') await cmdDht(cfg, []);
+      if (c === 's' || c === '1') await cmdStart(cfg);
+      else if (c === 'x' || c === '2') cmdStop();
+      else if (c === 'r' || c === '3') await cmdRestart(cfg);
+      else if (c === 'd' || c === '6') await cmdDatoms(cfg);
+      else if (c === 'h' || c === '9') await cmdDht(cfg, []);
+      else if (c === 'b') await cmdBundle(cfg);
+      else if (c === 'n') cfg = await cmdRename(cfg);
+      else if (c === 'w') { cfg = await runOnboarding(cfg); }
+      else if (c === 'c' || c === '4') cfg = await cmdConfigure(cfg);
+      else if (c === 'p' || c === '5') await cmdPing(cfg);
+      else if (c === 'u' || c === '8') await cmdUpdate(cfg);
+      else if (c === 'i' || c === '7') { cmdStatus(cfg); console.log(); cmdLogs(); await ask('\n[enter] '); }
       else console.log(`${C.gray}?${C.reset}`);
     } catch (e) { console.log(`${C.red}error: ${e.message}${C.reset}`); }
   }
@@ -829,7 +930,7 @@ ${C.bold} menu${C.reset}
 // entry
 
 const argv = process.argv.slice(2);
-const cfg = loadConfig();
+let cfg = loadConfig();
 // Invoked through the `datom-maps` symlink or with `configure`/`config`, or
 // with no args from the symlink -> the configuration UI.
 const invokedAs = path.basename(process.argv[1] || '');
@@ -840,7 +941,13 @@ if (argv.includes('--daemon')) {
   daemonLoop(cfg, st);
 } else {
   const cmd = argv[0];
-  if (isConfigUi && (!cmd || cmd === 'configure' || cmd === 'config')) { banner(); await cmdConfigure(cfg); }
+  // A node that has never been onboarded goes straight into onboarding when
+  // invoked without a command — that is the first thing a new install sees.
+  const needsOnboarding = !cfg.onboarded;
+  if (isConfigUi && (!cmd || cmd === 'configure')) { banner(); await cmdConfigure(cfg); }
+  else if (cmd === 'onboard' || cmd === 'onboarding' || cmd === 'setup') { banner(); cfg = await runOnboarding(cfg); }
+  else if (cmd === 'name' || cmd === 'rename') cfg = await cmdRename(cfg);
+  else if (!cmd && needsOnboarding && process.stdin.isTTY) cfg = await runOnboarding(cfg);
   else if (cmd === 'start') await cmdStart(cfg);
   else if (cmd === 'stop') cmdStop();
   else if (cmd === 'restart') await cmdRestart(cfg);
@@ -855,6 +962,23 @@ if (argv.includes('--daemon')) {
   else if (cmd === 'version') console.log(`datom-maps-node v${VERSION}`);
   else if (cmd === 'help' || cmd === '--help' || cmd === '-h') {
     console.log(ART);
-    console.log(`\nusage: datom-maps-node [start|stop|restart|configure|ping|datoms|dht|bundle|status|logs|update|version]`);
+    console.log(`\nusage: datom-maps-node <command>
+
+  onboard        first-run wizard: name the node, get a map copy, register
+  start          start the node daemon
+  stop           stop it
+  restart        stop + start
+  status         node, copy and dht status
+  logs           last log lines
+  datoms         download / offer / clear the local map copy
+  dht            dao.jing.dht status (dht get <address>)
+  name [label]   rename this node
+  configure      hub URL, heartbeat, dht peers (non-interactive flags ok)
+  ping           hub + node + dht reachability
+  bundle         sync the node bundle from the hub
+  update         self-update from the hub
+  version        print the version
+
+  with no command: the interactive menu (or onboarding on a fresh install)`);
   } else await menu(cfg);
 }
